@@ -3,6 +3,7 @@
 //! - On write: adding the fixed target to each message
 //! - On read: stripping the source address from responses
 
+use crate::async_stream::MessageReadStatus;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::ReadBuf;
@@ -29,11 +30,17 @@ impl<S: AsyncSourcedMessageStream> AsyncReadMessage for SnellFixedTargetStream<S
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    ) -> Poll<std::io::Result<MessageReadStatus>> {
         let this = self.get_mut();
         // Reads the message and discards the source address.
         match Pin::new(&mut this.stream).poll_read_sourced_message(cx, buf) {
-            Poll::Ready(Ok(_source)) => Poll::Ready(Ok(())),
+            Poll::Ready(Ok(source)) => {
+                Poll::Ready(Ok(if source.ip().is_unspecified() && source.port() == 0 {
+                    MessageReadStatus::Eof
+                } else {
+                    MessageReadStatus::Message
+                }))
+            }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
         }

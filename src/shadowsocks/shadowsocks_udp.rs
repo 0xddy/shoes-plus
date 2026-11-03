@@ -4,6 +4,7 @@
 //! separate from UoT: the underlying stream here is a UDP socket connected to the
 //! Shadowsocks server, not a TCP byte stream with length-prefixed messages.
 
+use crate::async_stream::MessageReadStatus;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -180,7 +181,7 @@ impl AsyncReadMessage for ShadowsocksUdpMessageStream {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    ) -> Poll<std::io::Result<MessageReadStatus>> {
         let this = self.get_mut();
 
         // Invalid authenticated packets are association-local noise, not EOF and
@@ -191,7 +192,10 @@ impl AsyncReadMessage for ShadowsocksUdpMessageStream {
             match Pin::new(&mut this.inner).poll_read_message(cx, &mut encrypted) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Ok(MessageReadStatus::Eof)) => {
+                    return Poll::Ready(Ok(MessageReadStatus::Eof));
+                }
+                Poll::Ready(Ok(MessageReadStatus::Message)) => {}
             }
 
             let packet = encrypted.filled().to_vec();
@@ -208,7 +212,7 @@ impl AsyncReadMessage for ShadowsocksUdpMessageStream {
                         )));
                     }
                     output.put_slice(&plaintext);
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(MessageReadStatus::Message));
                 }
                 Err(error) => {
                     log::debug!("dropping invalid Shadowsocks UDP packet: {error}");

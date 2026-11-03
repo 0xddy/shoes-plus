@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::address::NetLocation;
+use crate::dns::no_addresses::no_addresses_error;
 use crate::resolver::Resolver;
 
 /// Resolver that tries multiple DNS servers in order until one succeeds.
@@ -44,7 +45,7 @@ impl Resolver for CompositeResolver {
                 match resolver.resolve_location(&location).await {
                     Ok(addrs) if !addrs.is_empty() => {
                         if i > 0 {
-                            log::info!(
+                            log::debug!(
                                 "CompositeResolver: resolved {} via resolver #{} ({:?}) after {} failures",
                                 location,
                                 i,
@@ -61,7 +62,7 @@ impl Resolver for CompositeResolver {
                             resolver,
                             location
                         );
-                        last_error = Some(std::io::Error::other("empty response"));
+                        last_error = Some(no_addresses_error("empty response".to_owned()));
                     }
                     Err(e) => {
                         log::debug!(

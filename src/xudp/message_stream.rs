@@ -2,6 +2,7 @@
 // Wraps any AsyncStream and provides XUDP frame encoding/decoding with session management
 // Used by both VLESS and VMess protocols
 
+use crate::async_stream::MessageReadStatus;
 use bytes::{Buf, BufMut, BytesMut};
 use futures::ready;
 use std::collections::{HashMap, HashSet};
@@ -342,10 +343,6 @@ impl XudpMessageStream {
             // A New/Keep frame without DATA can still update the session target.
             return Ok(Some(DecodedSessionMessage::Ignored));
         };
-        if data.is_empty() {
-            return Ok(Some(DecodedSessionMessage::Ignored));
-        }
-
         // Determine destination
         let destination = if let Some(ref target) = metadata.target {
             target.clone()
@@ -733,7 +730,7 @@ impl AsyncReadMessage for XudpClientMessageStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    ) -> Poll<std::io::Result<MessageReadStatus>> {
         let (session_id, response_target) =
             match ready!(Pin::new(&mut self.inner).poll_read_session_message(cx, buf))? {
                 SessionMessage::Data {
@@ -792,7 +789,7 @@ impl AsyncReadMessage for XudpClientMessageStream {
                 self.target
             );
         }
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(MessageReadStatus::Message))
     }
 }
 
@@ -1063,6 +1060,36 @@ mod tests {
 
     fn xudp_data_frame(session_id: u16, target: NetLocation, payload: &[u8]) -> BytesMut {
         xudp_data_frame_with_status(session_id, SessionStatus::New, target, payload)
+    }
+
+    #[test]
+    fn empty_data_frames_are_delivered_without_hiding_following_frames() {
+        let target = NetLocation::from_str("127.0.0.1:53", None).unwrap();
+        let mut encoded = xudp_data_frame(7, target.clone(), b"");
+        encoded.extend_from_slice(&xudp_data_frame_with_status(
+            7,
+            SessionStatus::Keep,
+            target.clone(),
+            b"next",
+        ));
+        encoded.extend_from_slice(&xudp_data_frame_with_status(
+            7,
+            SessionStatus::Keep,
+            target,
+            b"",
+        ));
+        let mut stream = XudpMessageStream::new(Box::new(UnusedStream));
+        stream.feed_initial_read_data(&encoded).unwrap();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        for payload in [b"".as_slice(), b"next", b""] {
+            let mut storage = [0; 16];
+            let mut buf = ReadBuf::new(&mut storage);
+            assert!(matches!(
+                Pin::new(&mut stream).poll_read_session_message(&mut cx, &mut buf),
+                Poll::Ready(Ok(SessionMessage::Data { session_id: 7, .. }))
+            ));
+            assert_eq!(buf.filled(), payload);
+        }
     }
 
     fn xudp_end_frame(session_id: u16) -> BytesMut {

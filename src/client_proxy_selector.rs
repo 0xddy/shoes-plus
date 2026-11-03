@@ -1,4 +1,4 @@
-use log::{debug, error};
+use log::debug;
 use lru::LruCache;
 use parking_lot::RwLock;
 use std::hash::Hash;
@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::address::{AddressMask, NetLocationMask};
 use crate::client_proxy_chain::ClientChainGroup;
+use crate::logging::connection_events::log_outbound_failure;
 use crate::resolver::{Resolver, resolve_location};
 use crate::routing::predicate::{
     RouteContext, RouteMatchConfig, RoutePredicate, RoutePredicateError, RouteProtocol,
@@ -645,15 +646,21 @@ async fn match_rule(
                     }
                 }
                 Err(MatchMaskError::Fatal(e)) => {
-                    return Err(std::io::Error::other(format!(
-                        "fatal error while matching mask for {}: {e}",
-                        location.location()
-                    )));
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        MaskMatchContextError {
+                            location: location.location().clone(),
+                            source: e,
+                        },
+                    ));
                 }
                 Err(MatchMaskError::NonFatal(e)) => {
-                    error!(
-                        "Non-fatal error while trying to match mask for {}: {e}",
-                        location.location()
+                    log_outbound_failure(
+                        format_args!(
+                            "Non-fatal error while trying to match mask for {}",
+                            location.location()
+                        ),
+                        &e,
                     );
                 }
             }
@@ -701,6 +708,28 @@ async fn match_rule(
 enum MatchMaskError {
     NonFatal(std::io::Error),
     Fatal(std::io::Error),
+}
+
+#[derive(Debug)]
+struct MaskMatchContextError {
+    location: NetLocation,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for MaskMatchContextError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "fatal error while matching mask for {}: {}",
+            self.location, self.source
+        )
+    }
+}
+
+impl std::error::Error for MaskMatchContextError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 // Helper function for testing - exposed for unit tests
@@ -885,6 +914,34 @@ mod tests {
     /// Helper to create a mock resolver as Arc<dyn Resolver>
     fn mock_resolver() -> Arc<dyn Resolver> {
         Arc::new(MockResolver::new())
+    }
+
+    #[tokio::test]
+    async fn mask_routing_preserves_dns_failure_kind_and_no_addresses_source() {
+        let selector = ClientProxySelector::new(vec![block_rule(vec!["10.0.0.0/8"])]);
+        let destination = NetLocation::new(Address::Hostname("missing.test".into()), 443);
+
+        let missing = selector
+            .judge_tcp(destination.clone().into(), &mock_resolver())
+            .await
+            .unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            missing.to_string(),
+            "fatal error while matching mask for missing.test:443: No mock mapping for missing.test:443"
+        );
+
+        let empty_resolver: Arc<dyn Resolver> =
+            Arc::new(MockResolver::new().with_mapping("missing.test", 443, vec![]));
+        let empty = selector
+            .judge_tcp(destination.into(), &empty_resolver)
+            .await
+            .unwrap_err();
+        assert!(crate::dns::no_addresses::is_no_addresses_error(&empty));
+        assert_eq!(
+            empty.to_string(),
+            "fatal error while matching mask for missing.test:443: could not resolve location: missing.test:443"
+        );
     }
 
     /// Create a mock ClientChainGroup for testing (single chain with direct connector)

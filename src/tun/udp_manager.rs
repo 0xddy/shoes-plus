@@ -5,6 +5,7 @@
 //! via channel. This eliminates the busy-polling loop that previously caused
 //! CPU runaway under high-churn UDP workloads.
 
+use crate::async_stream::MessageReadStatus;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -425,7 +426,7 @@ async fn destination_task(
         // All branches return an Action value, deferring stream/buf access
         // to after the select block where all future borrows are released.
         enum Action {
-            Read(io::Result<()>),
+            Read(io::Result<MessageReadStatus>),
             Write(Option<Vec<u8>>),
             Timeout,
         }
@@ -439,11 +440,9 @@ async fn destination_task(
         };
 
         match action {
-            Action::Read(Ok(())) => {
+            Action::Read(Ok(MessageReadStatus::Eof)) => break,
+            Action::Read(Ok(MessageReadStatus::Message)) => {
                 let len = buf.filled().len();
-                if len == 0 {
-                    break;
-                }
                 sleep.as_mut().reset(Instant::now() + CONNECTION_TIMEOUT);
 
                 debug!(

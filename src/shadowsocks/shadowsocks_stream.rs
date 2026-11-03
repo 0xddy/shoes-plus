@@ -1,3 +1,4 @@
+use crate::async_stream::MessageReadStatus;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -887,11 +888,17 @@ impl AsyncWrite for ShadowsocksStream {
 
 impl AsyncReadMessage for ShadowsocksStream {
     fn poll_read_message(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        self.poll_read_inner(cx, buf, false)
+    ) -> std::task::Poll<std::io::Result<MessageReadStatus>> {
+        let before = buf.filled().len();
+        ready!(self.as_mut().poll_read_inner(cx, buf, false))?;
+        Poll::Ready(Ok(if self.is_eof && buf.filled().len() == before {
+            MessageReadStatus::Eof
+        } else {
+            MessageReadStatus::Message
+        }))
     }
 }
 

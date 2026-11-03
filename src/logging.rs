@@ -10,6 +10,8 @@ use std::io::Write;
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
+pub(crate) mod connection_events;
+
 /// Receives pre-formatted log lines. Implementations handle one output destination.
 pub trait LogWriter: Send + Sync {
     /// Writes a pre-formatted log line. `formatted` does NOT include a trailing newline.

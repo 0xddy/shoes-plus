@@ -1,3 +1,4 @@
+use crate::async_stream::MessageReadStatus;
 use futures::ready;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -53,10 +54,10 @@ impl AsyncReadTargetedMessage for SnellUdpStream {
         }
 
         let mut read_buf = ReadBuf::new(&mut this.read_buf);
-        ready!(Pin::new(&mut this.stream).poll_read_message(cx, &mut read_buf))?;
+        let status = ready!(Pin::new(&mut this.stream).poll_read_message(cx, &mut read_buf))?;
 
         let len = read_buf.filled().len();
-        if len == 0 {
+        if status == MessageReadStatus::Eof {
             this.is_eof = true;
             return Poll::Ready(Ok(NetLocation::UNSPECIFIED));
         }
@@ -261,10 +262,10 @@ impl AsyncReadSourcedMessage for SnellUdpClientStream {
         }
 
         let mut read_buf = ReadBuf::new(&mut this.read_buf);
-        ready!(Pin::new(&mut this.stream).poll_read_message(cx, &mut read_buf))?;
+        let status = ready!(Pin::new(&mut this.stream).poll_read_message(cx, &mut read_buf))?;
 
         let len = read_buf.filled().len();
-        if len == 0 {
+        if status == MessageReadStatus::Eof {
             this.is_eof = true;
             return Poll::Ready(Ok(SocketAddr::new(
                 std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED),

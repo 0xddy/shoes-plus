@@ -1,3 +1,4 @@
+use crate::async_stream::MessageReadStatus;
 use std::io::{Error, ErrorKind};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -361,10 +362,10 @@ impl<S: AsyncStream> AsyncReadMessage for TrojanUdpMessageStream<S> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out_buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    ) -> Poll<std::io::Result<MessageReadStatus>> {
         let this = self.get_mut();
         if this.is_eof {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(MessageReadStatus::Eof));
         }
 
         loop {
@@ -386,7 +387,7 @@ impl<S: AsyncStream> AsyncReadMessage for TrojanUdpMessageStream<S> {
                     } else {
                         this.read_end_index = 0;
                     }
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(MessageReadStatus::Message));
                 }
             }
 
@@ -404,7 +405,7 @@ impl<S: AsyncStream> AsyncReadMessage for TrojanUdpMessageStream<S> {
                     if read_len == 0 {
                         this.is_eof = true;
                         if this.read_end_index == 0 {
-                            return Poll::Ready(Ok(()));
+                            return Poll::Ready(Ok(MessageReadStatus::Eof));
                         }
                         return Poll::Ready(Err(Error::new(
                             ErrorKind::UnexpectedEof,
@@ -762,6 +763,38 @@ mod tests {
         let mut byte = [0_u8; 1];
         peer.shutdown().await.unwrap();
         assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn empty_udp_frames_are_distinct_from_transport_eof() {
+        let (client, mut peer) = duplex(1024);
+        let target = ipv4_target();
+        let mut stream = TrojanUdpMessageStream::new(TestStream(client), &target).unwrap();
+        for payload in [b"".as_slice(), b"after-empty", b""] {
+            peer.write_all(&encode_frame(&target, payload))
+                .await
+                .unwrap();
+        }
+        peer.shutdown().await.unwrap();
+        for expected in [b"".as_slice(), b"after-empty", b""] {
+            let mut storage = [0; 64];
+            let mut buf = ReadBuf::new(&mut storage);
+            assert_eq!(
+                poll_fn(|cx| Pin::new(&mut stream).poll_read_message(cx, &mut buf))
+                    .await
+                    .unwrap(),
+                MessageReadStatus::Message
+            );
+            assert_eq!(buf.filled(), expected);
+        }
+        let mut storage = [0; 64];
+        let mut buf = ReadBuf::new(&mut storage);
+        assert_eq!(
+            poll_fn(|cx| Pin::new(&mut stream).poll_read_message(cx, &mut buf))
+                .await
+                .unwrap(),
+            MessageReadStatus::Eof
+        );
     }
 
     #[tokio::test]

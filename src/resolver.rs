@@ -17,6 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 // Resolver is a public embedding API, so its public input types must be
 // reachable by crates such as shoes-engine as well.
 use crate::address::ResolvedLocation;
+use crate::dns::no_addresses::no_addresses_error;
 // `Address` is part of the embedding API used by shoes-engine; the standalone
 // binary's duplicate module graph does not reference it directly.
 #[allow(unused_imports)]
@@ -399,7 +400,7 @@ impl Resolver for RefreshingResolver {
                             };
                             if !unchanged {
                                 *inner.write().await = fresh;
-                                log::info!(
+                                log::debug!(
                                     "RefreshingResolver ({}): rebuilt after {}",
                                     description,
                                     refresh_reason
@@ -470,7 +471,7 @@ impl Resolver for RefreshingResolver {
                             };
                             if !unchanged {
                                 *inner.write().await = fresh.clone();
-                                log::info!(
+                                log::debug!(
                                     "RefreshingResolver ({}): rebuilt on {} error for {}",
                                     description,
                                     err.kind(),
@@ -554,7 +555,7 @@ pub async fn resolve_single_address(
     }
     let resolve_results = resolver.resolve_location(location).await?;
     if resolve_results.is_empty() {
-        return Err(std::io::Error::other(format!(
+        return Err(no_addresses_error(format!(
             "could not resolve location: {location}"
         )));
     }
@@ -585,7 +586,7 @@ pub async fn resolve_addresses_via(
         None => resolver.resolve_location(location).await?,
     };
     if addrs.is_empty() {
-        return Err(std::io::Error::other(format!(
+        return Err(no_addresses_error(format!(
             "could not resolve location: {location}"
         )));
     }
@@ -613,7 +614,7 @@ pub async fn resolve_location_via(
     }
     let addrs = resolve_addresses_via(resolver, upstream_tag, location.location()).await?;
     let addr = addrs.first().copied().ok_or_else(|| {
-        std::io::Error::other(format!(
+        no_addresses_error(format!(
             "could not resolve location: {}",
             location.location()
         ))
@@ -693,7 +694,7 @@ impl Resolver for CachingNativeResolver {
                 result.filter(|addr| !addr.ip().is_unspecified()).collect();
 
             if addrs.is_empty() {
-                return Err(std::io::Error::other(format!(
+                return Err(no_addresses_error(format!(
                     "DNS lookup returned no addresses for {address}"
                 )));
             }
@@ -753,7 +754,7 @@ impl ResolverCache {
             .into_iter()
             .next()
             .ok_or_else(|| {
-                std::io::Error::other(format!("DNS lookup returned no addresses for {target}"))
+                no_addresses_error(format!("DNS lookup returned no addresses for {target}"))
             })
     }
 
@@ -783,7 +784,7 @@ impl ResolverCache {
         // Resolve
         let addrs = self.resolver.resolve_location(target).await?;
         if addrs.is_empty() {
-            return Err(std::io::Error::other(format!(
+            return Err(no_addresses_error(format!(
                 "DNS lookup returned no addresses for {target}"
             )));
         }
@@ -803,7 +804,7 @@ impl ResolverCache {
         match self.poll_resolve_addresses(cx, target) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(addrs)) => Poll::Ready(addrs.into_iter().next().ok_or_else(|| {
-                std::io::Error::other(format!("DNS lookup returned no addresses for {target}"))
+                no_addresses_error(format!("DNS lookup returned no addresses for {target}"))
             })),
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
         }
@@ -849,7 +850,7 @@ impl ResolverCache {
             Poll::Ready(Ok(addrs)) => {
                 self.pending = None;
                 if addrs.is_empty() {
-                    return Poll::Ready(Err(std::io::Error::other(format!(
+                    return Poll::Ready(Err(no_addresses_error(format!(
                         "DNS lookup returned no addresses for {target}"
                     ))));
                 }
@@ -871,6 +872,7 @@ impl ResolverCache {
 mod tests {
     use super::*;
     use crate::address::Address;
+    use crate::dns::no_addresses::is_no_addresses_error;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Barrier;
 
@@ -1017,6 +1019,29 @@ mod tests {
 
     fn unique_location(index: usize) -> NetLocation {
         NetLocation::new(Address::Hostname(format!("host-{index}.example")), 443)
+    }
+
+    #[tokio::test]
+    async fn empty_results_from_resolution_helpers_keep_no_addresses_marker() {
+        let resolver: Arc<dyn Resolver> = Arc::new(MockResolver::with_addrs(vec![]));
+        let location = test_location();
+        let errors = [
+            resolve_single_address(&resolver, &location)
+                .await
+                .unwrap_err(),
+            resolve_addresses(&resolver, &location).await.unwrap_err(),
+            resolve_addresses_via(&resolver, Some(""), &location)
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert!(is_no_addresses_error(&error));
+            assert_eq!(error.kind(), std::io::ErrorKind::Other);
+            assert_eq!(
+                error.to_string(),
+                format!("could not resolve location: {location}")
+            );
+        }
     }
 
     #[test]

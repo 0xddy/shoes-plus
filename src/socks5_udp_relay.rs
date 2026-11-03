@@ -275,12 +275,6 @@ impl AsyncReadTargetedMessage for Socks5UdpRelayStream {
                             target,
                             payload.len()
                         );
-                        // Skip empty payloads - the copy loop interprets 0-byte reads as EOF
-                        if payload.is_empty() {
-                            log::debug!("SOCKS5 UDP relay: skipping empty payload");
-                            cx.waker().wake_by_ref();
-                            return Poll::Pending;
-                        }
                         if payload.len() > buf.remaining() {
                             return Poll::Ready(Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
@@ -400,6 +394,37 @@ impl AsyncTargetedMessageStream for Socks5UdpRelayStream {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn relay_delivers_empty_and_following_datagrams() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_address = socket.local_addr().unwrap();
+        let mut relay = Socks5UdpRelayStream::new(socket);
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = NetLocation::new(Address::Ipv4(Ipv4Addr::LOCALHOST), 53);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            for payload in [b"".as_slice(), b"after-empty", b""] {
+                client
+                    .send_to(&encode_socks5_udp_packet(&target, payload), relay_address)
+                    .await
+                    .unwrap();
+                let mut storage = [0; 64];
+                let mut buf = ReadBuf::new(&mut storage);
+                let destination = futures::future::poll_fn(|cx| {
+                    Pin::new(&mut relay).poll_read_targeted_message(cx, &mut buf)
+                })
+                .await
+                .unwrap();
+                assert_eq!(destination, target);
+                assert_eq!(buf.filled(), payload);
+            }
+        })
+        .await
+        .expect("SOCKS relay discarded a datagram");
+        futures::future::poll_fn(|cx| Pin::new(&mut relay).poll_shutdown_message(cx))
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn test_parse_ipv4_packet() {

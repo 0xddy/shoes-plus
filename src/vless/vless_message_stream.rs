@@ -1,3 +1,4 @@
+use crate::async_stream::MessageReadStatus;
 use std::io::{Error, ErrorKind, Result};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -47,11 +48,11 @@ impl<S: AsyncStream> AsyncReadMessage for VlessMessageStream<S> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out_buf: &mut ReadBuf<'_>,
-    ) -> Poll<Result<()>> {
+    ) -> Poll<Result<MessageReadStatus>> {
         let this = self.get_mut();
 
         if this.is_eof {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(MessageReadStatus::Eof));
         }
 
         loop {
@@ -72,7 +73,7 @@ impl<S: AsyncStream> AsyncReadMessage for VlessMessageStream<S> {
                         // this.read_end_index == total_len
                         this.read_end_index = 0;
                     }
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(MessageReadStatus::Message));
                 }
             }
 
@@ -87,7 +88,7 @@ impl<S: AsyncStream> AsyncReadMessage for VlessMessageStream<S> {
                     if n == 0 {
                         this.is_eof = true;
                         if this.read_end_index == 0 {
-                            return Poll::Ready(Ok(()));
+                            return Poll::Ready(Ok(MessageReadStatus::Eof));
                         } else {
                             return Poll::Ready(Err(Error::new(
                                 ErrorKind::UnexpectedEof,
@@ -195,3 +196,47 @@ impl<S: AsyncStream> AsyncPing for VlessMessageStream<S> {
 }
 
 impl<S: AsyncStream> AsyncMessageStream for VlessMessageStream<S> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn empty_frames_remain_messages_and_transport_eof_stays_terminal() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ((server, _), mut peer) = tokio::try_join!(
+            listener.accept(),
+            TcpStream::connect(listener.local_addr().unwrap())
+        )
+        .unwrap();
+        // Include an empty final frame immediately before transport EOF.
+        peer.write_all(b"\0\0\0\x03abc\0\0").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut stream = VlessMessageStream::new(server);
+        for expected in [b"".as_slice(), b"abc", b""] {
+            let mut storage = [0; 16];
+            let mut buf = ReadBuf::new(&mut storage);
+            assert_eq!(
+                poll_fn(|cx| Pin::new(&mut stream).poll_read_message(cx, &mut buf))
+                    .await
+                    .unwrap(),
+                MessageReadStatus::Message
+            );
+            assert_eq!(buf.filled(), expected);
+        }
+        for _ in 0..2 {
+            let mut storage = [0; 16];
+            let mut buf = ReadBuf::new(&mut storage);
+            assert_eq!(
+                poll_fn(|cx| Pin::new(&mut stream).poll_read_message(cx, &mut buf))
+                    .await
+                    .unwrap(),
+                MessageReadStatus::Eof
+            );
+            assert!(buf.filled().is_empty());
+        }
+    }
+}

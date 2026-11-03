@@ -9,6 +9,7 @@
 //! owns QUIC, HTTP/3 authentication, congestion-control negotiation and datagram
 //! session demultiplexing.
 
+use crate::async_stream::MessageReadStatus;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -743,7 +744,7 @@ impl AsyncReadMessage for Hysteria2RawUdpStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<io::Result<MessageReadStatus>> {
         match self.receiver.poll_recv(cx) {
             Poll::Ready(Some(datagram)) => {
                 if datagram.len() > buf.remaining() {
@@ -757,7 +758,7 @@ impl AsyncReadMessage for Hysteria2RawUdpStream {
                     )));
                 }
                 buf.put_slice(&datagram);
-                Poll::Ready(Ok(()))
+                Poll::Ready(Ok(MessageReadStatus::Message))
             }
             Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
@@ -1313,14 +1314,17 @@ impl AsyncReadMessage for Hysteria2UdpMessageStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<io::Result<MessageReadStatus>> {
         loop {
             let this = &mut *self;
             let mut datagram = ReadBuf::new(&mut *this.read_buffer);
             match Pin::new(&mut this.inner).poll_read_message(cx, &mut datagram) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => {
+                Poll::Ready(Ok(MessageReadStatus::Eof)) => {
+                    return Poll::Ready(Ok(MessageReadStatus::Eof));
+                }
+                Poll::Ready(Ok(MessageReadStatus::Message)) => {
                     let length = datagram.filled().len();
                     let owned = Bytes::copy_from_slice(&datagram.filled()[..length]);
                     match this.process_fragment(&owned)? {
@@ -1336,7 +1340,7 @@ impl AsyncReadMessage for Hysteria2UdpMessageStream {
                                 )));
                             }
                             output.put_slice(&payload);
-                            return Poll::Ready(Ok(()));
+                            return Poll::Ready(Ok(MessageReadStatus::Message));
                         }
                         None => continue,
                     }

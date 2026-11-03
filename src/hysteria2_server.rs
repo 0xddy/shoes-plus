@@ -1,3 +1,4 @@
+use crate::async_stream::MessageReadStatus;
 use lru::LruCache;
 use std::collections::hash_map::Entry;
 use std::future::Future;
@@ -133,6 +134,7 @@ use crate::dynamic::{
     ConnContext, SelectorSlot, TrafficMeterStream, UserContext, UserRegistry,
     scope_connection_until_cancelled,
 };
+use crate::logging::connection_events::{RoutineEvent, log_outbound_failure};
 use crate::quic_server::{
     QUIC_PRE_AUTH_TIMEOUT, QUIC_TRANSPORT_HANDSHAKE_TIMEOUT, QuicConnectionLifecycle,
     require_validated_quic_address,
@@ -540,24 +542,27 @@ async fn process_connection(
         result = async { tokio::try_join!(udp_loop, uni_loop, tcp_loop) } => result,
     };
 
-    // A transport failure ends every proxied stream on this connection. Keep one
-    // diagnostic at warning level: release builds compile out the per-loop debug
-    // messages, otherwise an INTERNAL_ERROR looks like a healthy but frozen node.
+    // Keep unexpected transport failures visible in release builds. Timeouts are
+    // common when clients leave or change networks, so summarize those at debug.
     let close_reason = connection.close_reason();
-    let abnormal_close = match &close_reason {
-        None | Some(quinn::ConnectionError::LocallyClosed) => false,
-        Some(quinn::ConnectionError::ApplicationClosed(close)) => {
-            close.error_code != 0u32.into() && close.error_code != CLOSE_ERR_CODE_OK.into()
-        }
-        Some(quinn::ConnectionError::ConnectionClosed(close)) => {
-            close.error_code != quinn::TransportErrorCode::NO_ERROR
-        }
-        Some(_) => true,
-    };
-    if abnormal_close {
+    if let Some(level) = authenticated_close_log_level(close_reason.as_ref())
+        && log::log_enabled!(level)
+    {
         let stats = connection.stats();
-        warn!(
-            "Hysteria2 authenticated connection ended abnormally: peer={}, reason={close_reason:?}, rx_bytes={}, tx_bytes={}, rtt={:?}, cwnd={}, sent_packets={}, lost_packets={}, peer_data_blocked={}, peer_stream_data_blocked={}",
+        let event = if level == log::Level::Debug {
+            "Hysteria2 authenticated connection timed out"
+        } else {
+            "Hysteria2 authenticated connection ended abnormally"
+        };
+        let log_close = |message: std::fmt::Arguments<'_>| {
+            if level == log::Level::Debug {
+                RoutineEvent::Hysteria2Timeout.log(message);
+            } else {
+                warn!("{message}");
+            }
+        };
+        log_close(format_args!(
+            "{event}: peer={}, reason={close_reason:?}, rx_bytes={}, tx_bytes={}, rtt={:?}, cwnd={}, sent_packets={}, lost_packets={}, peer_data_blocked={}, peer_stream_data_blocked={}",
             connection.remote_address(),
             stats.udp_rx.bytes,
             stats.udp_tx.bytes,
@@ -567,7 +572,7 @@ async fn process_connection(
             stats.path.lost_packets,
             stats.frame_rx.data_blocked,
             stats.frame_rx.stream_data_blocked,
-        );
+        ));
     }
 
     cancel_token.cancel();
@@ -580,6 +585,24 @@ async fn process_connection(
     match result {
         Ok(_) => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+fn authenticated_close_log_level(reason: Option<&quinn::ConnectionError>) -> Option<log::Level> {
+    match reason {
+        None | Some(quinn::ConnectionError::LocallyClosed) => None,
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if close.error_code == 0u32.into() || close.error_code == CLOSE_ERR_CODE_OK.into() =>
+        {
+            None
+        }
+        Some(quinn::ConnectionError::ConnectionClosed(close))
+            if close.error_code == quinn::TransportErrorCode::NO_ERROR =>
+        {
+            None
+        }
+        Some(quinn::ConnectionError::TimedOut) => Some(log::Level::Debug),
+        Some(_) => Some(log::Level::Warn),
     }
 }
 
@@ -1135,7 +1158,10 @@ async fn connect_udp_target(
     {
         Ok(decision) => decision,
         Err(error) => {
-            warn!("Hysteria2 UDP routing for {requested_location} failed: {error}");
+            log_outbound_failure(
+                format_args!("Hysteria2 UDP routing for {requested_location} failed"),
+                &error,
+            );
             return Err(error);
         }
     };
@@ -1150,7 +1176,10 @@ async fn connect_udp_target(
                 .connect_udp_bidirectional(resolver, remote_location)
                 .await
                 .map_err(|error| {
-                    warn!("Hysteria2 UDP outbound setup to {outbound_location} failed: {error}");
+                    log_outbound_failure(
+                        format_args!("Hysteria2 UDP outbound setup to {outbound_location} failed"),
+                        &error,
+                    );
                     error
                 })
                 .map(|stream| crate::dynamic::analysis::wrap_udp(stream, &requested_location))
@@ -1315,7 +1344,7 @@ async fn run_connected_udp_target_worker(
 
     enum TargetAction {
         Command(Option<UdpForwardCommand>),
-        Read(std::io::Result<usize>),
+        Read(std::io::Result<Option<usize>>),
     }
 
     loop {
@@ -1332,7 +1361,7 @@ async fn run_connected_udp_target_worker(
                     biased;
                     _ = cancel_token.cancelled() => return Ok(()),
                     result = poll_fn(|cx| Pin::new(&mut **remote).poll_read_message(cx, &mut read_buf)) => {
-                        TargetAction::Read(result.map(|()| read_buf.filled().len()))
+                        TargetAction::Read(result.map(|status| (status == MessageReadStatus::Message).then(|| read_buf.filled().len())))
                     }
                     command = outbound_rx.recv() => TargetAction::Command(command),
                 }
@@ -1342,7 +1371,7 @@ async fn run_connected_udp_target_worker(
                     _ = cancel_token.cancelled() => return Ok(()),
                     command = outbound_rx.recv() => TargetAction::Command(command),
                     result = poll_fn(|cx| Pin::new(&mut **remote).poll_read_message(cx, &mut read_buf)) => {
-                        TargetAction::Read(result.map(|()| read_buf.filled().len()))
+                        TargetAction::Read(result.map(|status| (status == MessageReadStatus::Message).then(|| read_buf.filled().len())))
                     }
                 }
             }
@@ -1368,7 +1397,9 @@ async fn run_connected_udp_target_worker(
             TargetAction::Command(None) => return Ok(()),
             TargetAction::Read(result) => {
                 prefer_read = false;
-                let payload_len = result?;
+                let Some(payload_len) = result? else {
+                    return Ok(());
+                };
                 let event = UdpTargetEvent::Message {
                     remote_location: remote_location.clone(),
                     generation,
@@ -2425,9 +2456,9 @@ mod tests {
         MAX_UDP_PACKET_SIZE, MAX_UDP_TARGETS_PER_SESSION, TCP_REQUEST_HEADER_TIMEOUT,
         TcpResponseWrite, UdpForwardCommand, UdpFragmentCache, UdpResponseSendOutcome, UdpSession,
         UdpTargetEvent, UdpTargetPermit, UdpTargetWorker, acquire_udp_target_permits,
-        checked_response_fragment_count, checked_udp_packet_len, cleanup_udp_sessions,
-        connect_udp_target, decode_udp_address_length, dispatch_udp_target_command,
-        encode_tcp_response, read_tcp_request_header_before_deadline,
+        authenticated_close_log_level, checked_response_fragment_count, checked_udp_packet_len,
+        cleanup_udp_sessions, connect_udp_target, decode_udp_address_length,
+        dispatch_udp_target_command, encode_tcp_response, read_tcp_request_header_before_deadline,
         run_connected_udp_target_worker, send_udp_response_with, try_admit_tcp_logical_flow,
         try_reserve_payload_bytes, try_reserve_udp_target_worker, udp_response_send_allowed,
         valid_udp_fragment, write_tcp_fast_open_replay, write_tcp_response,
@@ -2435,7 +2466,7 @@ mod tests {
     use crate::address::{Address, NetLocation, NetLocationMask};
     use crate::async_stream::{
         AsyncFlushMessage, AsyncMessageStream, AsyncPing, AsyncReadMessage, AsyncShutdownMessage,
-        AsyncWriteMessage,
+        AsyncWriteMessage, MessageReadStatus,
     };
     use crate::client_proxy_selector::{ClientProxySelector, ConnectAction, ConnectRule};
     use crate::config::{
@@ -2463,6 +2494,70 @@ mod tests {
     use tokio::time::{Instant, advance};
     use tokio_util::sync::CancellationToken;
 
+    #[test]
+    fn authenticated_close_normal_reasons_stay_silent() {
+        assert_eq!(authenticated_close_log_level(None), None);
+        let normal_reasons = [
+            quinn::ConnectionError::LocallyClosed,
+            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                error_code: 0u32.into(),
+                reason: Bytes::new(),
+            }),
+            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                error_code: super::CLOSE_ERR_CODE_OK.into(),
+                reason: Bytes::new(),
+            }),
+            quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+                error_code: quinn::TransportErrorCode::NO_ERROR,
+                frame_type: None,
+                reason: Bytes::new(),
+            }),
+        ];
+        for reason in normal_reasons {
+            assert_eq!(
+                authenticated_close_log_level(Some(&reason)),
+                None,
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn authenticated_close_timeout_is_debug() {
+        assert_eq!(
+            authenticated_close_log_level(Some(&quinn::ConnectionError::TimedOut)),
+            Some(log::Level::Debug),
+        );
+    }
+
+    #[test]
+    fn authenticated_close_unexpected_failures_stay_warning() {
+        let failures = [
+            quinn::ConnectionError::Reset,
+            quinn::ConnectionError::VersionMismatch,
+            quinn::ConnectionError::CidsExhausted,
+            quinn::ConnectionError::TransportError(
+                quinn::TransportErrorCode::PROTOCOL_VIOLATION.into(),
+            ),
+            quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+                error_code: quinn::TransportErrorCode::INTERNAL_ERROR,
+                frame_type: None,
+                reason: Bytes::from_static(b"stream failure"),
+            }),
+            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                error_code: 1u32.into(),
+                reason: Bytes::from_static(b"application failure"),
+            }),
+        ];
+        for reason in failures {
+            assert_eq!(
+                authenticated_close_log_level(Some(&reason)),
+                Some(log::Level::Warn),
+                "{reason:?}",
+            );
+        }
+    }
+
     struct CountingWriteMessageStream(Arc<AtomicUsize>);
 
     impl AsyncReadMessage for CountingWriteMessageStream {
@@ -2470,7 +2565,7 @@ mod tests {
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
             _buf: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        ) -> Poll<std::io::Result<MessageReadStatus>> {
             Poll::Pending
         }
     }
@@ -2529,11 +2624,11 @@ mod tests {
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        ) -> Poll<std::io::Result<MessageReadStatus>> {
             match self.reply.take() {
                 Some(reply) => {
                     buf.put_slice(&reply);
-                    Poll::Ready(Ok(()))
+                    Poll::Ready(Ok(MessageReadStatus::Message))
                 }
                 None => Poll::Pending,
             }

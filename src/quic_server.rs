@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use log::{debug, warn};
+use crate::logging::connection_events::log_outbound_failure;
+use log::debug;
 use quinn::EndpointConfig;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
@@ -717,7 +718,10 @@ async fn serve_stream(
             {
                 Ok(action) => action,
                 Err(error) => {
-                    warn!("UDP routing for {requested_location} failed: {error}");
+                    log_outbound_failure(
+                        format_args!("UDP routing for {requested_location} failed"),
+                        &error,
+                    );
                     return Err(error);
                 }
             };
@@ -731,7 +735,10 @@ async fn serve_stream(
                         .connect_udp_bidirectional(&resolver, remote_location)
                         .await
                         .map_err(|error| {
-                            warn!("UDP outbound setup to {outbound_location} failed: {error}");
+                            log_outbound_failure(
+                                format_args!("UDP outbound setup to {outbound_location} failed"),
+                                &error,
+                            );
                             error
                         })?;
 

@@ -1,3 +1,4 @@
+use crate::async_stream::MessageReadStatus;
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -7,10 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::logging::connection_events::log_outbound_failure;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use futures::future::poll_fn;
-use log::{debug, warn};
+use log::debug;
 use lru::LruCache;
 use rustc_hash::FxHashMap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -1414,7 +1416,10 @@ async fn connect_udp_target(
     {
         Ok(decision) => decision,
         Err(error) => {
-            warn!("TUIC UDP routing for {requested_location} failed: {error}");
+            log_outbound_failure(
+                format_args!("TUIC UDP routing for {requested_location} failed"),
+                &error,
+            );
             return Err(error);
         }
     };
@@ -1429,7 +1434,10 @@ async fn connect_udp_target(
                 .connect_udp_bidirectional(resolver, remote_location)
                 .await
                 .map_err(|error| {
-                    warn!("TUIC UDP outbound setup to {outbound_location} failed: {error}");
+                    log_outbound_failure(
+                        format_args!("TUIC UDP outbound setup to {outbound_location} failed"),
+                        &error,
+                    );
                     error
                 })
                 .map(|stream| crate::dynamic::analysis::wrap_udp(stream, &requested_location))
@@ -1590,7 +1598,13 @@ async fn run_udp_target_worker(
                         let mut read_buf = ReadBuf::new(&mut remote_buf);
                         poll_fn(|cx| Pin::new(&mut *remote).poll_read_message(cx, &mut read_buf))
                             .await
-                            .map(|()| read_buf.filled().len())
+                            .and_then(|status| match status {
+                                MessageReadStatus::Message => Ok(read_buf.filled().len()),
+                                MessageReadStatus::Eof => Err(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    "TUIC UDP target stream closed",
+                                )),
+                            })
                     } => UdpTargetWork::Read(result),
                 }
             } => work,
@@ -3284,7 +3298,7 @@ mod tests {
     use crate::address::{Address, NetLocation};
     use crate::async_stream::{
         AsyncFlushMessage, AsyncMessageStream, AsyncPing, AsyncReadMessage, AsyncShutdownMessage,
-        AsyncWriteMessage,
+        AsyncWriteMessage, MessageReadStatus,
     };
     use crate::dynamic::{ConnContext, UserContext};
     use bytes::Bytes;
@@ -3310,7 +3324,7 @@ mod tests {
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
             _buf: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        ) -> Poll<std::io::Result<MessageReadStatus>> {
             Poll::Pending
         }
     }
@@ -3366,7 +3380,7 @@ mod tests {
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
             _buf: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        ) -> Poll<std::io::Result<MessageReadStatus>> {
             Poll::Pending
         }
     }
@@ -3426,11 +3440,11 @@ mod tests {
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        ) -> Poll<std::io::Result<MessageReadStatus>> {
             if self.written && !self.reply_sent {
                 self.reply_sent = true;
                 buf.put_slice(b"reply-a");
-                Poll::Ready(Ok(()))
+                Poll::Ready(Ok(MessageReadStatus::Message))
             } else {
                 self.read_waker = Some(cx.waker().clone());
                 Poll::Pending

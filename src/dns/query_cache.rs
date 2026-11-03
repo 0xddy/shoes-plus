@@ -21,6 +21,7 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use crate::address::NetLocation;
+use crate::dns::no_addresses::no_addresses_error;
 use crate::dns::parsed::IpStrategy;
 use crate::resolver::Resolver;
 
@@ -543,7 +544,7 @@ impl Resolver for SharedNativeResolver {
             };
             addresses.retain(|address| !address.is_unspecified());
             if addresses.is_empty() {
-                return Err(io::Error::other(format!(
+                return Err(no_addresses_error(format!(
                     "native DNS lookup returned no addresses for {name_string}"
                 )));
             }

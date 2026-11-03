@@ -1,6 +1,7 @@
 //! Optional, payload-level analytics hooks. No transport, aggregation or storage
 //! policy belongs in the proxy core. The observer is sampled once per routed flow.
 
+use crate::async_stream::MessageReadStatus;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -615,7 +616,7 @@ impl<T: AsyncReadMessage + Unpin> AsyncReadMessage for AnalysisStream<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<io::Result<MessageReadStatus>> {
         self.sniff_expiry(cx);
         self.read_begin();
         let before = buf.filled().len();
@@ -770,6 +771,42 @@ mod tests {
         assert_eq!(&reply, b"reply");
         assert_eq!(budget.reserved.load(Ordering::Relaxed), 0);
         assert_eq!(budget.releases.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn udp_analysis_wrapper_preserves_empty_datagrams_and_eof_status() {
+        let budget = Arc::new(BudgetFlow::default());
+        budget.allowed.store(true, Ordering::Relaxed);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ((server, _), mut peer) = tokio::try_join!(
+            listener.accept(),
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        )
+        .unwrap();
+        let inner = crate::vless::VlessMessageStream::new(server);
+        let mut stream = AnalysisStream::try_new(inner, Arc::new(FlowHandle(budget.clone())), None)
+            .ok()
+            .unwrap();
+        peer.write_all(b"\0\0\0\x03abc").await.unwrap();
+        peer.shutdown().await.unwrap();
+        for (expected_status, expected_payload) in [
+            (MessageReadStatus::Message, b"".as_slice()),
+            (MessageReadStatus::Message, b"abc"),
+            (MessageReadStatus::Eof, b""),
+        ] {
+            let mut storage = [0; 16];
+            let mut buf = ReadBuf::new(&mut storage);
+            let status = futures::future::poll_fn(|cx| {
+                Pin::new(&mut stream).poll_read_message(cx, &mut buf)
+            })
+            .await
+            .unwrap();
+            assert_eq!(status, expected_status);
+            assert_eq!(buf.filled(), expected_payload);
+        }
+        drop(stream);
+        assert_eq!(budget.reserved.load(Ordering::Relaxed), 0);
+        assert_eq!(budget.closed.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

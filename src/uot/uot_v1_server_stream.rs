@@ -10,6 +10,7 @@
 //! - UoT V1 and V2 non-connect use sing `AddrParser`
 //! - h2mux `packet_addr` uses SOCKS-style `SocksaddrSerializer`
 
+use crate::async_stream::MessageReadStatus;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -398,9 +399,13 @@ impl AsyncReadMessage for VlessPacketAddrClientStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    ) -> Poll<std::io::Result<MessageReadStatus>> {
         ready!(Pin::new(&mut self.inner).poll_read_targeted_message(cx, buf))?;
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(if self.inner.is_eof {
+            MessageReadStatus::Eof
+        } else {
+            MessageReadStatus::Message
+        }))
     }
 }
 
@@ -517,6 +522,44 @@ mod tests {
         let (ipv6_location, ipv6_len) = parse_vless_packet_address(&ipv6_wire).unwrap().unwrap();
         assert_eq!(ipv6_location.to_socket_addr_nonblocking(), Some(ipv6));
         assert_eq!(ipv6_len, 19);
+    }
+
+    #[tokio::test]
+    async fn packetaddr_client_preserves_empty_frames_and_distinguishes_eof() {
+        let (client, mut peer) = tcp_pair().await.unwrap();
+        let target: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let mut stream = VlessPacketAddrClientStream::new(Box::new(client), target);
+        for payload in [b"".as_slice(), b"after-empty", b""] {
+            poll_fn(|cx| Pin::new(&mut stream).poll_write_message(cx, payload))
+                .await
+                .unwrap();
+            poll_fn(|cx| Pin::new(&mut stream).poll_flush_message(cx))
+                .await
+                .unwrap();
+            let expected = encode_packet(write_vless_packet_address, &target, payload);
+            let mut wire = vec![0; expected.len()];
+            peer.read_exact(&mut wire).await.unwrap();
+            assert_eq!(wire, expected);
+            peer.write_all(&wire).await.unwrap();
+            let mut storage = [0; 64];
+            let mut buf = ReadBuf::new(&mut storage);
+            assert_eq!(
+                poll_fn(|cx| Pin::new(&mut stream).poll_read_message(cx, &mut buf))
+                    .await
+                    .unwrap(),
+                MessageReadStatus::Message
+            );
+            assert_eq!(buf.filled(), payload);
+        }
+        peer.shutdown().await.unwrap();
+        let mut storage = [0; 64];
+        let mut buf = ReadBuf::new(&mut storage);
+        assert_eq!(
+            poll_fn(|cx| Pin::new(&mut stream).poll_read_message(cx, &mut buf))
+                .await
+                .unwrap(),
+            MessageReadStatus::Eof
+        );
     }
 
     #[tokio::test]

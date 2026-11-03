@@ -60,7 +60,7 @@ hyper = { version = "*", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "*", features = ["tokio", "server"] }
 indexmap = "*"
 libc = "*"
-log = { version = "*", features = ["std", "release_max_level_info"] }
+log = { version = "*", features = ["std", "release_max_level_debug"] }
 lru = "*"
 md-5 = "*"
 memchr = "*"

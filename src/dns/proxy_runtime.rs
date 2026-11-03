@@ -1,5 +1,6 @@
 //! Custom RuntimeProvider that routes TCP connections through proxy chains.
 
+use crate::async_stream::MessageReadStatus;
 use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
@@ -19,6 +20,7 @@ use tokio::sync::mpsc;
 use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::client_proxy_chain::ClientChainGroup;
+use crate::logging::connection_events::log_outbound_failure;
 use crate::resolver::Resolver;
 use crate::socket_util::new_udp_socket;
 
@@ -122,16 +124,18 @@ impl RuntimeProvider for ProxyRuntimeProvider {
                     Ok(AsyncIoTokioAsStd(result.client_stream))
                 }
                 Ok(Err(e)) => {
-                    log::warn!(
-                        "DNS upstream connect to {} failed in {:?}: {}",
-                        server_addr,
-                        started.elapsed(),
-                        e
+                    log_outbound_failure(
+                        format_args!(
+                            "DNS upstream connect to {} failed in {:?}",
+                            server_addr,
+                            started.elapsed()
+                        ),
+                        &e,
                     );
                     Err(e)
                 }
                 Err(_) => {
-                    log::warn!(
+                    log::debug!(
                         "DNS upstream connect to {} timed out in {:?}",
                         server_addr,
                         started.elapsed()
@@ -602,7 +606,10 @@ impl quinn::AsyncUdpSocket for ProxyQuicSocket {
             ProxyQuicTransport::Connected(stream) => {
                 let mut read_buf = ReadBuf::new(&mut bufs[0]);
                 match Pin::new(&mut **stream).poll_read_message(cx, &mut read_buf) {
-                    Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+                    Poll::Ready(Ok(MessageReadStatus::Message)) => {
+                        Poll::Ready(Ok(Some(read_buf.filled().len())))
+                    }
+                    Poll::Ready(Ok(MessageReadStatus::Eof)) => Poll::Ready(Ok(None)),
                     Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
                     Poll::Pending => Poll::Pending,
                 }
@@ -610,8 +617,8 @@ impl quinn::AsyncUdpSocket for ProxyQuicSocket {
         };
 
         match result {
-            Poll::Ready(Ok(len)) => {
-                if len == 0 {
+            Poll::Ready(Ok(message)) => {
+                let Some(len) = message else {
                     let error = io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "QUIC proxy datagram stream closed",
@@ -620,7 +627,7 @@ impl quinn::AsyncUdpSocket for ProxyQuicSocket {
                         io::Error::new(error.kind(), error.to_string()),
                     ));
                     return Poll::Ready(Err(error));
-                }
+                };
                 meta[0] = quinn::udp::RecvMeta {
                     addr: self.server_addr,
                     len,
@@ -833,11 +840,11 @@ mod tests {
             self: Pin<&mut Self>,
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
+        ) -> Poll<io::Result<MessageReadStatus>> {
             match self.get_mut().inbound.poll_recv(cx) {
                 Poll::Ready(Some(message)) if message.len() <= buf.remaining() => {
                     buf.put_slice(&message);
-                    Poll::Ready(Ok(()))
+                    Poll::Ready(Ok(MessageReadStatus::Message))
                 }
                 Poll::Ready(Some(message)) => Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -847,7 +854,7 @@ mod tests {
                         buf.remaining()
                     ),
                 ))),
-                Poll::Ready(None) => Poll::Ready(Ok(())),
+                Poll::Ready(None) => Poll::Ready(Ok(MessageReadStatus::Eof)),
                 Poll::Pending => Poll::Pending,
             }
         }

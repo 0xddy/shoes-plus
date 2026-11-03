@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use log::{debug, error, warn};
+use log::{debug, error};
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -30,6 +30,7 @@ use crate::dynamic::{
     ConnContext, HandlerSlot, InboundReplayScope, InboundReplayState, ServerHandle,
     TrafficMeterStream, UserRegistry, scope_connection_until_cancelled,
 };
+use crate::logging::connection_events::log_outbound_failure;
 use crate::quic_server::start_quic_servers_with_resolved_bind;
 use crate::resolver::Resolver;
 use crate::routing::protocol::{
@@ -452,7 +453,10 @@ where
             {
                 Ok(action) => action,
                 Err(error) => {
-                    warn!("UDP routing for {requested_location} failed: {error}");
+                    log_outbound_failure(
+                        format_args!("UDP routing for {requested_location} failed"),
+                        &error,
+                    );
                     return Err(error);
                 }
             };
@@ -466,7 +470,10 @@ where
                         .connect_udp_bidirectional(&resolver, remote_location)
                         .await
                         .map_err(|error| {
-                            warn!("UDP outbound setup to {outbound_location} failed: {error}");
+                            log_outbound_failure(
+                                format_args!("UDP outbound setup to {outbound_location} failed"),
+                                &error,
+                            );
                             error
                         })?;
 
@@ -631,7 +638,7 @@ pub(crate) fn client_stream_setup_timeout(
     remote_location: &NetLocation,
     elapsed: tokio::time::error::Elapsed,
 ) -> std::io::Error {
-    warn!("TCP outbound setup to {remote_location} timed out: {elapsed}");
+    debug!("TCP outbound setup to {remote_location} timed out: {elapsed}");
     std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         format!("client setup to {remote_location} timed out: {elapsed}"),
@@ -671,7 +678,10 @@ pub(crate) async fn prepare_client_tcp_stream_with_metadata(
     let action = match action_result {
         Ok(action) => action,
         Err(error) => {
-            warn!("TCP outbound routing for {requested_location} failed: {error}");
+            log_outbound_failure(
+                format_args!("TCP outbound routing for {requested_location} failed"),
+                &error,
+            );
             return Err(error);
         }
     };
@@ -686,7 +696,10 @@ pub(crate) async fn prepare_client_tcp_stream_with_metadata(
                 .connect_tcp(remote_location, &resolver)
                 .await
                 .map_err(|error| {
-                    warn!("TCP outbound setup to {outbound_location} failed: {error}");
+                    log_outbound_failure(
+                        format_args!("TCP outbound setup to {outbound_location} failed"),
+                        &error,
+                    );
                     error
                 })?;
             setup.client_stream = crate::dynamic::analysis::wrap_tcp(

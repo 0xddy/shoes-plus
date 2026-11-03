@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use http::Response;
-use log::{debug, warn};
+use log::debug;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -18,6 +18,7 @@ use tokio::time::interval;
 use crate::client_proxy_selector::{ClientProxySelector, ConnectDecision};
 use crate::copy_bidirectional::copy_bidirectional;
 use crate::dynamic::{ConnContext, current_connection};
+use crate::logging::connection_events::log_outbound_failure;
 use crate::resolver::Resolver;
 use crate::routing::protocol::{SniffedTcpMetadata, sniff_tcp};
 use crate::routing::{ServerStream, run_udp_routing};
@@ -530,14 +531,20 @@ async fn handle_h2mux_tcp(
             )
             .await
             .map_err(|error| {
-                warn!("H2MUX TCP route selection for {destination} failed: {error}");
+                log_outbound_failure(
+                    format_args!("H2MUX TCP route selection for {destination} failed"),
+                    &error,
+                );
                 error
             })?,
         None => proxy_selector
             .judge_tcp(destination.clone().into(), &resolver)
             .await
             .map_err(|error| {
-                warn!("H2MUX TCP route selection for {destination} failed: {error}");
+                log_outbound_failure(
+                    format_args!("H2MUX TCP route selection for {destination} failed"),
+                    &error,
+                );
                 error
             })?,
     };
@@ -556,7 +563,10 @@ async fn handle_h2mux_tcp(
                 .connect_tcp(remote_location.clone(), &resolver)
                 .await
                 .map_err(|error| {
-                    warn!("H2MUX outbound TCP connect to {remote_location} failed: {error}");
+                    log_outbound_failure(
+                        format_args!("H2MUX outbound TCP connect to {remote_location} failed"),
+                        &error,
+                    );
                     error
                 })?;
 
@@ -649,7 +659,10 @@ async fn handle_h2mux_udp(
         .judge_udp(destination.clone().into(), &resolver)
         .await
         .map_err(|error| {
-            warn!("H2MUX UDP route selection for {destination} failed: {error}");
+            log_outbound_failure(
+                format_args!("H2MUX UDP route selection for {destination} failed"),
+                &error,
+            );
             error
         })?;
 
@@ -663,7 +676,10 @@ async fn handle_h2mux_udp(
                 .connect_udp_bidirectional(&resolver, remote_location.clone())
                 .await
                 .map_err(|error| {
-                    warn!("H2MUX outbound UDP connect to {remote_location} failed: {error}");
+                    log_outbound_failure(
+                        format_args!("H2MUX outbound UDP connect to {remote_location} failed"),
+                        &error,
+                    );
                     error
                 })?;
 

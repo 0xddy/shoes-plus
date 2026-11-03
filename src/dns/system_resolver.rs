@@ -24,6 +24,7 @@ use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use crate::address::NetLocation;
 use crate::client_proxy_chain::ClientChainGroup;
 use crate::dns::hickory_resolver::{HickoryResolver, HickoryResolverOptions};
+use crate::dns::no_addresses::no_addresses_error;
 use crate::dns::parsed::IpStrategy;
 use crate::dns::system_config::{
     ResolvedDnsOverTlsMode, ResolvedNameServer, SystemConfiguration, SystemdResolvedConfiguration,
@@ -573,7 +574,7 @@ impl Resolver for OrderedSystemResolver {
                 .map(|address| SocketAddr::new(address, port))
                 .collect::<Vec<_>>();
             if addresses.is_empty() {
-                return Err(std::io::Error::other(format!(
+                return Err(no_addresses_error(format!(
                     "system DNS lookup returned no addresses for {name}"
                 )));
             }

@@ -1,3 +1,4 @@
+use crate::async_stream::MessageReadStatus;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -924,7 +925,7 @@ impl AsyncReadMessage for VmessStream {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    ) -> std::task::Poll<std::io::Result<MessageReadStatus>> {
         let this = self.get_mut();
 
         if this.read_header_state != ReadHeaderState::Done && !this.is_eof {
@@ -935,7 +936,7 @@ impl AsyncReadMessage for VmessStream {
                 let len = read_buf.filled().len();
                 if len == 0 {
                     this.is_eof = true;
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(MessageReadStatus::Eof));
                 }
                 this.unprocessed_end_offset += len;
                 this.process_read_header()?;
@@ -958,7 +959,7 @@ impl AsyncReadMessage for VmessStream {
                     DecryptState::BufferFull => {
                         assert!(this.processed_end_offset > 0);
                         this.read_processed(buf);
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Ok(MessageReadStatus::Message));
                     }
                     DecryptState::Success => {
                         continue;
@@ -969,7 +970,7 @@ impl AsyncReadMessage for VmessStream {
 
         if this.processed_end_offset > 0 {
             this.read_processed(buf);
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(MessageReadStatus::Message));
         }
 
         match this.try_decrypt()? {
@@ -980,16 +981,16 @@ impl AsyncReadMessage for VmessStream {
             DecryptState::BufferFull => {
                 assert!(this.processed_end_offset > 0);
                 this.read_processed(buf);
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(MessageReadStatus::Message));
             }
             DecryptState::Success => {
                 this.read_processed(buf);
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(MessageReadStatus::Message));
             }
         }
 
         if this.is_eof {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(MessageReadStatus::Eof));
         }
 
         loop {
@@ -1016,8 +1017,9 @@ impl AsyncReadMessage for VmessStream {
                     // TODO: I don't think we ever hit this clause.
                     // The only time we read is when processed_end_offset is 0.
                     this.read_processed(buf);
+                    return Poll::Ready(Ok(MessageReadStatus::Message));
                 }
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(MessageReadStatus::Eof));
             }
 
             this.unprocessed_end_offset += len;
@@ -1027,16 +1029,16 @@ impl AsyncReadMessage for VmessStream {
                 DecryptState::NeedData => {}
                 DecryptState::ReceivedEof => {
                     this.is_eof = true;
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(MessageReadStatus::Eof));
                 }
                 DecryptState::BufferFull => {
                     assert!(this.processed_end_offset > 0);
                     this.read_processed(buf);
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(MessageReadStatus::Message));
                 }
                 DecryptState::Success => {
                     this.read_processed(buf);
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(MessageReadStatus::Message));
                 }
             }
 

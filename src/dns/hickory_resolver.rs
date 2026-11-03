@@ -24,12 +24,14 @@ use hickory_resolver::{ConnectionProvider, PoolContext, Resolver};
 
 use crate::address::NetLocation;
 use crate::client_proxy_chain::ClientChainGroup;
+use crate::dns::no_addresses::no_addresses_error;
 use crate::dns::parsed::IpStrategy;
 use crate::dns::proxy_runtime::ProxyRuntimeProvider;
 use crate::dns::{
     DnsCachePolicy, DnsClientSubnet, DnsExchangeResponse, DnsQueryCache, DnsQuestion,
     DnsQuestionType,
 };
+use crate::logging::connection_events::log_outbound_failure;
 use crate::resolver::Resolver as ShoesResolver;
 
 /// Tuning options for hickory-backed resolvers.
@@ -844,13 +846,15 @@ impl ShoesResolver for HickoryResolver {
                 }
             }
             .map_err(|error| {
-                log::warn!(
-                    "DNS lookup failed via {}: {}:{} in {:?}: {}",
-                    description,
-                    name,
-                    port,
-                    started.elapsed(),
-                    error
+                log_outbound_failure(
+                    format_args!(
+                        "DNS lookup failed via {}: {}:{} in {:?}",
+                        description,
+                        name,
+                        port,
+                        started.elapsed()
+                    ),
+                    &error,
                 );
                 error
             })?;
@@ -861,14 +865,14 @@ impl ShoesResolver for HickoryResolver {
                 .map(|ip| SocketAddr::new(ip, port))
                 .collect();
             if addrs.is_empty() {
-                return Err(std::io::Error::other(format!(
+                return Err(no_addresses_error(format!(
                     "DNS lookup returned no addresses for {name}"
                 )));
             }
 
             let elapsed = started.elapsed();
             if elapsed > Duration::from_millis(500) {
-                log::info!(
+                log::debug!(
                     "slow DNS lookup via {}: {}:{} -> {:?} in {:?}",
                     description,
                     name,

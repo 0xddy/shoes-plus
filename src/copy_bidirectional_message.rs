@@ -1,3 +1,4 @@
+use crate::async_stream::MessageReadStatus;
 use futures::ready;
 use tokio::io::ReadBuf;
 
@@ -18,6 +19,7 @@ struct CopyBuffer {
     need_flush: bool,
     need_write_ping: bool,
     cache_length: usize,
+    has_message: bool,
     buf: Box<[u8]>,
     read_count: usize,
 }
@@ -29,6 +31,7 @@ impl CopyBuffer {
             need_flush,
             need_write_ping: false,
             cache_length: 0,
+            has_message: false,
             buf: allocate_vec(65535).into_boxed_slice(),
             read_count: 0,
         }
@@ -44,28 +47,30 @@ impl CopyBuffer {
         R: AsyncMessageStream + ?Sized,
         W: AsyncMessageStream + ?Sized,
     {
-        // Check tokio's cooperative budget to prevent task starvation
-        let coop = ready!(tokio::task::coop::poll_proceed(cx));
-
         loop {
+            // Each datagram consumes a budget unit, including empty datagrams.
+            let coop = ready!(tokio::task::coop::poll_proceed(cx));
             let mut did_read = false;
             let mut did_write = false;
             let mut read_pending = false;
             let mut write_pending = false;
 
-            if !self.read_done && self.cache_length == 0 {
+            if !self.read_done && !self.has_message {
                 let me = &mut *self;
                 let mut buf = ReadBuf::new(&mut me.buf);
                 match reader.as_mut().poll_read_message(cx, &mut buf) {
                     Poll::Ready(val) => {
-                        val?;
+                        let status = val?;
                         let n = buf.filled().len();
-                        if n == 0 {
+                        if status == MessageReadStatus::Eof {
                             self.read_done = true;
                         } else {
                             self.cache_length = n;
+                            self.has_message = true;
                             did_read = true;
-                            self.read_count = self.read_count.wrapping_add(n);
+                            // Activity tracks datagrams rather than byte count:
+                            // an empty datagram must refresh association expiry.
+                            self.read_count = self.read_count.wrapping_add(1);
                             coop.made_progress();
                         }
                     }
@@ -75,7 +80,7 @@ impl CopyBuffer {
                 }
             }
 
-            if self.cache_length > 0 {
+            if self.has_message {
                 let me = &mut *self;
                 match writer
                     .as_mut()
@@ -84,6 +89,7 @@ impl CopyBuffer {
                     Poll::Ready(val) => {
                         val?;
                         self.cache_length = 0;
+                        self.has_message = false;
                         self.need_flush = true;
                         // Don't bother writing ping, since we just wrote.
                         self.need_write_ping = false;
@@ -124,7 +130,7 @@ impl CopyBuffer {
             }
 
             // If we've written all the data and we've seen EOF, finish the transfer.
-            if self.read_done && self.cache_length == 0 {
+            if self.read_done && !self.has_message {
                 return Poll::Ready(Ok(()));
             }
 
@@ -240,17 +246,9 @@ where
 /// writing any data read to the opposing stream.
 /// This happens in both directions concurrently.
 ///
-/// If an EOF is observed on one stream, [`shutdown()`] will be invoked on
-/// the other, and reading from that stream will stop. Copying of data in
-/// the other direction will continue.
-///
-/// The future will complete successfully once both directions of communication has been shut down.
-/// A direction is shut down when the reader reports EOF,
-/// at which point [`shutdown()`] is called on the corresponding writer. When finished,
-/// it will return a tuple of the number of bytes copied from a to b
-/// and the number of bytes copied from b to a, in that order.
-///
-/// [`shutdown()`]: crate::io::AsyncWriteExt::shutdown
+/// Empty datagrams are forwarded normally. Explicit EOF on either stream
+/// flushes and shuts down the opposing message writer, then completes the
+/// association. An idle association also completes after its timeout.
 ///
 /// # Errors
 ///
@@ -258,9 +256,6 @@ where
 /// or `b` returns an error. Some data read from either stream may be lost (not
 /// written to the other stream) in this case.
 ///
-/// # Return value
-///
-/// Returns a tuple of bytes copied `a` to `b` and bytes copied `b` to `a`.
 pub async fn copy_bidirectional_message<A, B>(
     a: &mut A,
     b: &mut B,
@@ -289,4 +284,150 @@ where
         last_active: Instant::now(),
     }
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::async_stream::{
+        AsyncFlushMessage, AsyncPing, AsyncReadMessage, AsyncShutdownMessage, AsyncWriteMessage,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::sync::mpsc;
+
+    struct ChannelStream {
+        incoming: mpsc::UnboundedReceiver<Vec<u8>>,
+        outgoing: mpsc::UnboundedSender<Vec<u8>>,
+        shutdown: Arc<AtomicBool>,
+        delay_write_once: bool,
+    }
+
+    impl AsyncReadMessage for ChannelStream {
+        fn poll_read_message(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<MessageReadStatus>> {
+            match self.incoming.poll_recv(cx) {
+                Poll::Ready(Some(message)) => {
+                    buf.put_slice(&message);
+                    Poll::Ready(Ok(MessageReadStatus::Message))
+                }
+                Poll::Ready(None) => Poll::Ready(Ok(MessageReadStatus::Eof)),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+    impl AsyncWriteMessage for ChannelStream {
+        fn poll_write_message(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<()>> {
+            if std::mem::take(&mut self.delay_write_once) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.outgoing.send(buf.to_vec()).unwrap();
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncFlushMessage for ChannelStream {
+        fn poll_flush_message(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncShutdownMessage for ChannelStream {
+        fn poll_shutdown_message(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.shutdown.store(true, Ordering::SeqCst);
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncPing for ChannelStream {
+        fn supports_ping(&self) -> bool {
+            false
+        }
+        fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
+            Poll::Ready(Ok(false))
+        }
+    }
+    impl AsyncMessageStream for ChannelStream {}
+
+    fn channel_stream(
+        delay_write_once: bool,
+    ) -> (
+        ChannelStream,
+        mpsc::UnboundedSender<Vec<u8>>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
+        let (input, incoming) = mpsc::unbounded_channel();
+        let (outgoing, output) = mpsc::unbounded_channel();
+        (
+            ChannelStream {
+                incoming,
+                outgoing,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                delay_write_once,
+            },
+            input,
+            output,
+        )
+    }
+
+    #[tokio::test]
+    async fn empty_datagrams_survive_backpressure_in_both_directions_and_eof_closes() {
+        let (mut a, a_input, mut a_output) = channel_stream(true);
+        let (mut b, b_input, mut b_output) = channel_stream(true);
+        let b_shutdown = b.shutdown.clone();
+        let task =
+            tokio::spawn(
+                async move { copy_bidirectional_message(&mut a, &mut b, false, false).await },
+            );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            for payload in [b"".as_slice(), b"after-empty", b""] {
+                a_input.send(payload.to_vec()).unwrap();
+                assert_eq!(b_output.recv().await.unwrap(), payload);
+                b_input.send(payload.to_vec()).unwrap();
+                assert_eq!(a_output.recv().await.unwrap(), payload);
+            }
+            assert!(!task.is_finished());
+            drop(a_input);
+            task.await.unwrap().unwrap();
+            assert!(b_shutdown.load(Ordering::SeqCst));
+        })
+        .await
+        .expect("empty message or EOF did not make progress");
+    }
+
+    #[tokio::test]
+    async fn empty_datagram_refreshes_an_expired_association() {
+        let (mut a, a_input, _a_output) = channel_stream(false);
+        let (mut b, _b_input, mut b_output) = channel_stream(false);
+        a_input.send(Vec::new()).unwrap();
+        let mut copy = Box::pin(CopyBidirectional {
+            a: &mut a,
+            b: &mut b,
+            a_buf: CopyBuffer::new(false),
+            b_buf: CopyBuffer::new(false),
+            a_to_b: TransferState::Running,
+            b_to_a: TransferState::Running,
+            sleep_future: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(60))),
+            last_active: Instant::now()
+                - std::time::Duration::from_secs(u64::from(DEFAULT_ASSOCIATION_TIMEOUT_SECS) + 1),
+        });
+        std::future::poll_fn(|cx| {
+            assert!(copy.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(copy.a_buf.read_count, 1);
+        assert!(copy.last_active.elapsed().as_secs() < 1);
+        assert!(b_output.try_recv().unwrap().is_empty());
+    }
 }

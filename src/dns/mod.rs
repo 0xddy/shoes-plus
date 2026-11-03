@@ -14,6 +14,7 @@ mod builder;
 mod client_subnet;
 mod composite_resolver;
 mod hickory_resolver;
+pub(crate) mod no_addresses;
 mod parsed;
 mod policy;
 mod predefined;

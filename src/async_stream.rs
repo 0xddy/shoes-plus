@@ -20,12 +20,20 @@ pub trait AsyncPing {
     fn poll_write_ping(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<bool>>;
 }
 
+/// A datagram can contain no bytes. Only `Eof` ends a message stream;
+/// `Message` always denotes one complete datagram, including an empty one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageReadStatus {
+    Message,
+    Eof,
+}
+
 pub trait AsyncReadMessage {
     fn poll_read_message(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>>;
+    ) -> Poll<std::io::Result<MessageReadStatus>>;
 }
 
 pub trait AsyncWriteMessage {
@@ -229,8 +237,9 @@ impl AsyncReadMessage for UdpSocket {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    ) -> Poll<std::io::Result<MessageReadStatus>> {
         self.poll_recv(cx, buf)
+            .map(|result| result.map(|()| MessageReadStatus::Message))
     }
 }
 
@@ -397,7 +406,7 @@ impl<T: ?Sized + AsyncReadMessage + Unpin> AsyncReadMessage for Box<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    ) -> Poll<std::io::Result<MessageReadStatus>> {
         Pin::new(&mut **self).poll_read_message(cx, buf)
     }
 }
@@ -407,7 +416,7 @@ impl<T: ?Sized + AsyncReadMessage + Unpin> AsyncReadMessage for &mut T {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    ) -> Poll<std::io::Result<MessageReadStatus>> {
         Pin::new(&mut **self).poll_read_message(cx, buf)
     }
 }

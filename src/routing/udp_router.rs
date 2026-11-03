@@ -7,6 +7,7 @@
 //! - DelayQueue for O(1) session expiry (no iteration)
 //! - Work queues for pending writes/flushes/responses (no iteration over all sessions)
 
+use crate::async_stream::MessageReadStatus;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::io;
@@ -18,7 +19,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use indexmap::IndexMap;
-use log::{debug, warn};
+use log::debug;
 use lru::LruCache;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use tokio::io::ReadBuf;
@@ -34,6 +35,7 @@ use crate::async_stream::{
     SessionMessageTarget,
 };
 use crate::client_proxy_selector::{ClientProxySelector, ConnectDecision};
+use crate::logging::connection_events::log_outbound_failure;
 use crate::resolver::{Resolver, resolve_addresses};
 use crate::util::allocate_vec;
 
@@ -292,6 +294,11 @@ impl ServerStream {
         match self {
             ServerStream::Targeted(stream) => {
                 match Pin::new(stream).poll_read_targeted_message(cx, buf) {
+                    Poll::Ready(Ok(dest))
+                        if dest == NetLocation::UNSPECIFIED && buf.filled().is_empty() =>
+                    {
+                        Poll::Ready(Ok(InboundMessage::Eof))
+                    }
                     Poll::Ready(Ok(dest)) => {
                         Poll::Ready(Ok(InboundMessage::Packet(InboundPacket {
                             destination: dest.into(),
@@ -413,6 +420,7 @@ struct InboundPacket {
 }
 
 enum InboundMessage {
+    Eof,
     Packet(InboundPacket),
     SessionEnd(u16),
     UnknownKeep(u16),
@@ -649,6 +657,10 @@ impl<'a> UdpRouter<'a> {
 
     fn handle_inbound_message(&mut self, message: InboundMessage) -> InboundAction {
         match message {
+            InboundMessage::Eof => {
+                self.set_server_read_eof();
+                InboundAction::Stop
+            }
             InboundMessage::Packet(packet) => InboundAction::Packet(packet),
             InboundMessage::SessionEnd(session_id) => {
                 debug!("[UdpRouter] peer ended protocol session {session_id}");
@@ -681,9 +693,9 @@ impl<'a> UdpRouter<'a> {
     fn poll_read_server_with_control_buffer(&mut self, cx: &mut Context<'_>) -> (bool, bool) {
         let mut made_progress = false;
         for _ in 0..CONTROL_READ_BUDGET {
-            let (message, len) = {
+            let message = {
                 let mut read_buf = ReadBuf::new(&mut self.control_read_buffer);
-                let message = match self.server.poll_read_message(cx, &mut read_buf) {
+                match self.server.poll_read_message(cx, &mut read_buf) {
                     Poll::Ready(Ok(message)) => {
                         made_progress = true;
                         message
@@ -694,18 +706,13 @@ impl<'a> UdpRouter<'a> {
                         return (made_progress, false);
                     }
                     Poll::Pending => return (made_progress, false),
-                };
-                (message, read_buf.filled().len())
+                }
             };
 
             match self.handle_inbound_message(message) {
                 InboundAction::Continue => continue,
                 InboundAction::Stop => return (true, false),
                 InboundAction::Packet(packet) => {
-                    if len == 0 {
-                        self.set_server_read_eof();
-                        return (true, false);
-                    }
                     if self.reject_fresh_protocol_new(&packet) {
                         return (true, false);
                     }
@@ -766,11 +773,6 @@ impl<'a> UdpRouter<'a> {
                 len, packet.destination, packet.status
             );
 
-            if len == 0 {
-                self.set_server_read_eof();
-                break;
-            }
-
             // Look up session
             let key_state = match &self.session_lookup {
                 SessionLookup::ByDestination(map) => {
@@ -823,7 +825,7 @@ impl<'a> UdpRouter<'a> {
                             buf = new_buf;
                         }
                         Poll::Ready(Err(e)) => {
-                            warn!("remote write error: {}", e);
+                            log_outbound_failure(format_args!("remote write error"), &e);
                             session.remote_write_eof = true;
                             if session.should_remove() {
                                 self.sessions_to_remove.insert(id);
@@ -922,7 +924,7 @@ impl<'a> UdpRouter<'a> {
                         .push_back(PendingWrite { id, buf, len });
                 }
                 Poll::Ready(Err(e)) => {
-                    warn!("remote write error: {}", e);
+                    log_outbound_failure(format_args!("remote write error"), &e);
                     session.in_remote_write_queue -= 1;
                     self.remote_write_pool.release(buf);
                     session.remote_write_eof = true;
@@ -961,7 +963,7 @@ impl<'a> UdpRouter<'a> {
                 }
                 Poll::Ready(Err(error)) => {
                     if !session.remote_write_eof {
-                        warn!("remote flush error: {error}");
+                        log_outbound_failure(format_args!("remote flush error"), &error);
                     }
                     session.in_remote_flush_queue = false;
                     session.remote_write_eof = true;
@@ -1007,13 +1009,13 @@ impl<'a> UdpRouter<'a> {
                 let mut read_buf = ReadBuf::new(&mut buf);
 
                 match Pin::new(&mut session.remote).poll_read_message(cx, &mut read_buf) {
-                    Poll::Ready(Ok(())) => {
+                    Poll::Ready(Ok(status)) => {
                         let len = read_buf.filled().len();
                         debug!(
                             "[UdpRouter] Read {} bytes from session remote (session {})",
                             len, session.destination
                         );
-                        if len == 0 {
+                        if status == MessageReadStatus::Eof {
                             session.remote_read_eof = true;
                             if session.should_remove() {
                                 self.sessions_to_remove.insert(id);
@@ -1247,38 +1249,37 @@ impl<'a> UdpRouter<'a> {
                 session.expiry_key = Some(expiry_key);
 
                 // Try to write immediately
-                if !initial_data.is_empty() {
-                    debug!(
-                        "Writing initial_data ({} bytes) to session for {}",
-                        initial_data.len(),
-                        session.destination
-                    );
-                    match Pin::new(&mut session.remote).poll_write_message(cx, &initial_data) {
-                        Poll::Ready(Ok(())) => {
-                            debug!("Initial data write succeeded, queueing flush");
-                            session.last_write = Instant::now();
-                            // Note: expiry was just set above when inserting into expiry_queue
-                            if !session.in_remote_flush_queue {
-                                session.in_remote_flush_queue = true;
-                                self.remote_flush_queue.push_back(id);
-                            }
+                // A pending create always owns one first datagram, even if it is empty.
+                debug!(
+                    "Writing initial_data ({} bytes) to session for {}",
+                    initial_data.len(),
+                    session.destination
+                );
+                match Pin::new(&mut session.remote).poll_write_message(cx, &initial_data) {
+                    Poll::Ready(Ok(())) => {
+                        debug!("Initial data write succeeded, queueing flush");
+                        session.last_write = Instant::now();
+                        // Note: expiry was just set above when inserting into expiry_queue
+                        if !session.in_remote_flush_queue {
+                            session.in_remote_flush_queue = true;
+                            self.remote_flush_queue.push_back(id);
                         }
-                        Poll::Pending => {
-                            debug!("Initial data write pending, queueing for later");
-                            if let Some(mut buf) = self.remote_write_pool.acquire() {
-                                let len = initial_data.len();
-                                buf[..len].copy_from_slice(&initial_data);
-                                session.in_remote_write_queue += 1;
-                                self.remote_write_queue
-                                    .push_back(PendingWrite { id, buf, len });
-                            }
+                    }
+                    Poll::Pending => {
+                        debug!("Initial data write pending, queueing for later");
+                        if let Some(mut buf) = self.remote_write_pool.acquire() {
+                            let len = initial_data.len();
+                            buf[..len].copy_from_slice(&initial_data);
+                            session.in_remote_write_queue += 1;
+                            self.remote_write_queue
+                                .push_back(PendingWrite { id, buf, len });
                         }
-                        Poll::Ready(Err(e)) => {
-                            warn!("remote write error: {}", e);
-                            session.remote_write_eof = true;
-                            if session.should_remove() {
-                                self.sessions_to_remove.insert(id);
-                            }
+                    }
+                    Poll::Ready(Err(e)) => {
+                        log_outbound_failure(format_args!("remote write error"), &e);
+                        session.remote_write_eof = true;
+                        if session.should_remove() {
+                            self.sessions_to_remove.insert(id);
                         }
                     }
                 }
@@ -1295,7 +1296,10 @@ impl<'a> UdpRouter<'a> {
                     // Mark as blocked
                     self.blocked.put(destination.clone(), ());
                 } else {
-                    warn!("Failed to create UDP session for {destination}: {e}");
+                    log_outbound_failure(
+                        format_args!("Failed to create UDP session for {destination}"),
+                        &e,
+                    );
                 }
                 // Remove from pending in lookup
                 match (&mut self.session_lookup, &lookup_key) {
@@ -1986,7 +1990,7 @@ mod tests {
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
             _buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
+        ) -> Poll<io::Result<MessageReadStatus>> {
             Poll::Pending
         }
     }
@@ -2036,7 +2040,7 @@ mod tests {
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
             _buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
+        ) -> Poll<io::Result<MessageReadStatus>> {
             Poll::Pending
         }
     }
@@ -2274,6 +2278,148 @@ mod tests {
             unreachable!();
         };
         assert!(lookup.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_first_session_datagram_and_remote_replies_are_forwarded() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut server = ServerStream::Session(Box::new(PacketServer {
+            events: VecDeque::from([(
+                SessionMessage::Data {
+                    session_id: 71,
+                    status: SessionMessageStatus::New,
+                    target: SessionMessageTarget::unresolved(literal_destination(address)),
+                },
+                Vec::new(),
+            )]),
+            writes: writes.clone(),
+            ends: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let selector = direct_udp_selector(resolver.clone());
+        let mut router = UdpRouter::new(&mut server, selector, resolver, false);
+        let (payload, source) = receive_remote_datagram(&mut router, &peer).await;
+        assert!(payload.is_empty());
+        assert!(!router.server_read_eof);
+        for (index, payload) in [b"".as_slice(), b"after-empty", b""]
+            .into_iter()
+            .enumerate()
+        {
+            peer.send_to(payload, source).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while writes.lock().unwrap().len() <= index {
+                    futures::future::poll_fn(|cx| {
+                        router.poll_inbound(cx, false);
+                        Poll::Ready(())
+                    })
+                    .await;
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("remote datagram was lost");
+            assert_eq!(writes.lock().unwrap()[index].1, payload);
+        }
+        assert_eq!(router.sessions.len(), 1);
+    }
+
+    async fn receive_remote_datagram(
+        router: &mut UdpRouter<'_>,
+        peer: &tokio::net::UdpSocket,
+    ) -> (Vec<u8>, SocketAddr) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let mut storage = [0; 64];
+            loop {
+                futures::future::poll_fn(|cx| {
+                    router.poll_outbound(cx, false);
+                    router.poll_inbound(cx, false);
+                    Poll::Ready(())
+                })
+                .await;
+                match peer.try_recv_from(&mut storage) {
+                    Ok((len, source)) => return (storage[..len].to_vec(), source),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        tokio::task::yield_now().await
+                    }
+                    Err(error) => panic!("UDP receive failed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("router did not forward datagram")
+    }
+
+    #[tokio::test]
+    async fn targeted_empty_datagrams_do_not_hide_transport_eof() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ((stream, _), mut client) = tokio::try_join!(
+            listener.accept(),
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        )
+        .unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut server =
+            ServerStream::Targeted(Box::new(crate::uot::UotV1ServerStream::new_uot(stream)));
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let selector = direct_udp_selector(resolver.clone());
+        let mut router = UdpRouter::new(&mut server, selector, resolver, false);
+        for payload in [b"".as_slice(), b"after-empty", b""] {
+            let mut frame = vec![0, 127, 0, 0, 1];
+            frame.extend_from_slice(&peer.local_addr().unwrap().port().to_be_bytes());
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            frame.extend_from_slice(payload);
+            client.write_all(&frame).await.unwrap();
+            assert_eq!(receive_remote_datagram(&mut router, &peer).await.0, payload);
+            assert!(!router.server_read_eof);
+        }
+        client.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !router.server_read_eof {
+                futures::future::poll_fn(|cx| {
+                    router.poll_outbound(cx, false);
+                    Poll::Ready(())
+                })
+                .await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("targeted transport EOF was lost");
+    }
+
+    #[tokio::test]
+    async fn empty_data_before_end_under_backpressure_is_not_stream_eof() {
+        let session_id = 72;
+        let address: SocketAddr = "127.0.0.1:20000".parse().unwrap();
+        let mut server = ServerStream::Session(Box::new(PacketServer {
+            events: VecDeque::from([
+                (
+                    SessionMessage::Data {
+                        session_id,
+                        status: SessionMessageStatus::Keep,
+                        target: SessionMessageTarget::new(
+                            ResolvedLocation::with_resolved(literal_destination(address), address),
+                            address,
+                        ),
+                    },
+                    Vec::new(),
+                ),
+                (SessionMessage::End { session_id }, Vec::new()),
+            ]),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            ends: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let selector = Arc::new(ClientProxySelector::new(Vec::new()));
+        let mut router = UdpRouter::new(&mut server, selector, resolver, false);
+        exhaust_remote_write_pool(&mut router, session_id);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        router.poll_read_server(&mut cx);
+        assert!(!router.server_read_eof);
+        assert!(router.sessions.is_empty());
     }
 
     #[tokio::test]

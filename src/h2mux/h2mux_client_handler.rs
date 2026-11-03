@@ -8,6 +8,7 @@
 //! multiplexing, setup_client_tcp_stream and the proxy chain group need significant changes
 //! to allow the handler to manage its own transport connections.
 
+use crate::async_stream::MessageReadStatus;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -288,7 +289,7 @@ impl AsyncReadMessage for H2MuxUdpMessageStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<io::Result<MessageReadStatus>> {
         let this = &mut *self;
 
         loop {
@@ -303,8 +304,7 @@ impl AsyncReadMessage for H2MuxUdpMessageStream {
                                 let n = temp_buf.filled().len();
                                 if n == 0 {
                                     if this.read_header_pos == 0 {
-                                        // EOF at message boundary - return empty
-                                        return Poll::Ready(Ok(()));
+                                        return Poll::Ready(Ok(MessageReadStatus::Eof));
                                     }
                                     return Poll::Ready(Err(io::Error::new(
                                         io::ErrorKind::UnexpectedEof,
@@ -327,7 +327,7 @@ impl AsyncReadMessage for H2MuxUdpMessageStream {
                     if len == 0 {
                         // Empty message
                         this.read_state = ReadState::Header;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Ok(MessageReadStatus::Message));
                     }
 
                     if len > buf.remaining() {
@@ -356,7 +356,7 @@ impl AsyncReadMessage for H2MuxUdpMessageStream {
                             if this.read_data_remaining == 0 {
                                 // Message complete
                                 this.read_state = ReadState::Header;
-                                return Poll::Ready(Ok(()));
+                                return Poll::Ready(Ok(MessageReadStatus::Message));
                             }
                             // Continue reading
                         }
