@@ -189,6 +189,9 @@ impl QuicSocketBinder for ProxyQuicBinder {
         local_addr: SocketAddr,
         server_addr: SocketAddr,
     ) -> Result<Arc<dyn quinn::AsyncUdpSocket>, io::Error> {
+        let bytes = crate::resources::limits().quic_dns_memory_bytes;
+        let memory = crate::resources::try_quic_memory(bytes)
+            .ok_or_else(|| crate::resources::quic_memory_exhausted(bytes))?;
         if !self.chain_group.is_direct_only() {
             if !self.chain_group.supports_udp() {
                 return Err(io::Error::new(
@@ -203,7 +206,12 @@ impl QuicSocketBinder for ProxyQuicBinder {
                 self.bootstrap_resolver.clone(),
                 self.connect_timeout,
             )
-            .map(|socket| socket as Arc<dyn quinn::AsyncUdpSocket>);
+            .map(|socket| {
+                Arc::new(DnsQuicSocket {
+                    socket,
+                    _memory: memory,
+                }) as Arc<dyn quinn::AsyncUdpSocket>
+            });
         }
 
         let socket = if self.bind_interface.is_some() {
@@ -234,7 +242,50 @@ impl QuicSocketBinder for ProxyQuicBinder {
             std::net::UdpSocket::bind(local_addr)?
         };
 
-        quinn::TokioRuntime.wrap_udp_socket(socket)
+        Ok(Arc::new(DnsQuicSocket {
+            socket: quinn::TokioRuntime.wrap_udp_socket(socket)?,
+            _memory: memory,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct DnsQuicSocket {
+    socket: Arc<dyn quinn::AsyncUdpSocket>,
+    _memory: crate::resources::BudgetPermit,
+}
+
+impl quinn::AsyncUdpSocket for DnsQuicSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        self.socket.clone().create_io_poller()
+    }
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+        self.socket.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.socket.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.socket.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.socket.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.socket.may_fragment()
     }
 }
 

@@ -65,7 +65,9 @@ pub use meter::{
     current_connection, scope_connection, scope_connection_until_cancelled,
     spawn_connection_until_cancelled,
 };
-pub use registry::{ShadowsocksIdentity, TuicIdentity, UserRegistry, VmessIdentity};
+pub use registry::{
+    ShadowsocksIdentity, TuicIdentity, UserRegistry, VmessIdentity, WireguardIdentity,
+};
 pub use reload::{HandlerSlot, SelectorSlot, ServerHandle};
 pub use static_registry::StaticUserRegistry;
 pub use user::{UserContext, UserStats};

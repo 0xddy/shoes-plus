@@ -20,6 +20,8 @@ use super::vless_util::{COMMAND_MUX, COMMAND_TCP, COMMAND_UDP, vision_flow_addon
 const PACKET_ADDR_MAGIC_ADDRESS: &str = "sp.packet-addr.v2fly.arpa";
 
 pub struct VlessTcpClientHandler {
+    encryption: Option<std::sync::Arc<super::encryption::ClientEncryption>>,
+    vision: bool,
     user_id: Box<[u8]>,
     udp_enabled: bool,
     packet_encoding: Option<VlessPacketEncoding>,
@@ -36,12 +38,24 @@ impl std::fmt::Debug for VlessTcpClientHandler {
 }
 
 impl VlessTcpClientHandler {
+    pub(crate) fn with_encryption(
+        mut self,
+        encryption: Option<std::sync::Arc<super::encryption::ClientEncryption>>,
+        vision: bool,
+    ) -> Self {
+        self.encryption = encryption;
+        self.vision = vision;
+        self
+    }
+
     pub fn new(
         user_id: &str,
         udp_enabled: bool,
         packet_encoding: Option<VlessPacketEncoding>,
     ) -> Self {
         Self {
+            encryption: None,
+            vision: false,
             user_id: parse_uuid(user_id).unwrap().into_boxed_slice(),
             udp_enabled,
             packet_encoding,
@@ -56,6 +70,19 @@ impl TcpClientHandler for VlessTcpClientHandler {
         mut client_stream: Box<dyn AsyncStream>,
         remote_location: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
+        if let Some(encryption) = &self.encryption {
+            let stream = encryption.handshake(client_stream).await?;
+            if self.vision {
+                return setup_vision_client(
+                    stream,
+                    &self.user_id,
+                    remote_location.location(),
+                    super::vision_stream::VisionWriteErrorPolicy::AcknowledgeAccepted,
+                )
+                .await;
+            }
+            client_stream = Box::new(stream);
+        }
         write_vless_header(
             &mut client_stream,
             &self.user_id,
@@ -85,6 +112,21 @@ impl TcpClientHandler for VlessTcpClientHandler {
         client_stream: Box<dyn AsyncStream>,
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        let client_stream: Box<dyn AsyncStream> = if let Some(encryption) = &self.encryption {
+            let stream = encryption.handshake(client_stream).await?;
+            if self.vision && self.packet_encoding == Some(VlessPacketEncoding::Xudp) {
+                return setup_vision_xudp(
+                    stream,
+                    &self.user_id,
+                    target,
+                    super::vision_stream::VisionWriteErrorPolicy::AcknowledgeAccepted,
+                )
+                .await;
+            }
+            Box::new(stream)
+        } else {
+            client_stream
+        };
         setup_vless_udp_stream(client_stream, &self.user_id, target, self.packet_encoding).await
     }
 }
@@ -101,18 +143,35 @@ where
     IO: crate::async_stream::AsyncStream + 'static,
 {
     if packet_encoding != Some(VlessPacketEncoding::Xudp) {
+        stream.allow_streaming_reads();
         return setup_vless_udp_stream(Box::new(stream), user_id, target, packet_encoding).await;
     }
 
+    setup_vision_xudp(
+        stream,
+        user_id,
+        target,
+        super::vision_stream::VisionWriteErrorPolicy::Legacy,
+    )
+    .await
+}
+
+async fn setup_vision_xudp<S: super::vision_transport::VisionTransport + 'static>(
+    mut stream: S,
+    user_id: &[u8],
+    target: ResolvedLocation,
+    policy: super::vision_stream::VisionWriteErrorPolicy,
+) -> std::io::Result<Box<dyn AsyncMessageStream>> {
     let resolved_target = require_resolved_target(&target)?;
     write_vless_mux_header(&mut stream, user_id, vision_flow_addon_data()).await?;
     stream.flush().await?;
 
     // sing-vmess applies Vision framing to CommandMux, unlike CommandUdp.
-    let (io, connection) = stream.into_inner();
+
     let mut user_uuid = [0_u8; 16];
     user_uuid.copy_from_slice(user_id);
-    let vision_stream = VisionStream::new_client(io, connection, user_uuid);
+    let vision_stream =
+        VisionStream::new_client(stream, user_uuid)?.with_write_error_policy(policy);
     Ok(Box::new(XudpClientMessageStream::new(
         Box::new(vision_stream),
         target.into_location(),
@@ -178,13 +237,28 @@ fn require_resolved_target(target: &ResolvedLocation) -> std::io::Result<std::ne
 }
 
 pub async fn setup_custom_tls_vision_vless_client_stream<IO>(
-    mut tls_stream: CryptoTlsStream<IO>,
+    tls_stream: CryptoTlsStream<IO>,
     user_id: &[u8],
     remote_location: &NetLocation,
 ) -> std::io::Result<TcpClientSetupResult>
 where
     IO: crate::async_stream::AsyncStream + 'static,
 {
+    setup_vision_client(
+        tls_stream,
+        user_id,
+        remote_location,
+        super::vision_stream::VisionWriteErrorPolicy::Legacy,
+    )
+    .await
+}
+
+async fn setup_vision_client<S: super::vision_transport::VisionTransport + 'static>(
+    mut tls_stream: S,
+    user_id: &[u8],
+    remote_location: &NetLocation,
+    policy: super::vision_stream::VisionWriteErrorPolicy,
+) -> std::io::Result<TcpClientSetupResult> {
     write_vless_header(
         &mut tls_stream,
         user_id,
@@ -194,10 +268,10 @@ where
     .await?;
     tls_stream.flush().await?;
 
-    let (io, connection) = tls_stream.into_inner();
     let mut user_uuid = [0u8; 16];
     user_uuid.copy_from_slice(user_id);
-    let vision_stream = VisionStream::new_client(io, connection, user_uuid);
+    let vision_stream =
+        VisionStream::new_client(tls_stream, user_uuid)?.with_write_error_policy(policy);
 
     Ok(TcpClientSetupResult {
         client_stream: Box::new(vision_stream),

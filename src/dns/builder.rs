@@ -28,6 +28,7 @@ const SYSTEM_DNS_CONFIG_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Registry of resolved DNS groups with lazy default resolver.
 pub struct DnsRegistry {
+    forbidden: Arc<[ipnetwork::IpNetwork]>,
     groups: FxHashMap<String, Arc<dyn Resolver>>,
     /// Default resolver, created lazily only if needed.
     default_resolver: Option<Arc<dyn Resolver>>,
@@ -42,6 +43,7 @@ impl DnsRegistry {
 
     fn with_query_cache(query_cache: Arc<DnsQueryCache>) -> Self {
         Self {
+            forbidden: Arc::from([]),
             groups: FxHashMap::default(),
             default_resolver: None,
             query_cache,
@@ -75,11 +77,14 @@ impl DnsRegistry {
     /// already-warm shared question-cache entries.
     pub fn get_or_create_default(&mut self) -> Arc<dyn Resolver> {
         if self.default_resolver.is_none() {
-            self.default_resolver = Some(Arc::new(SharedNativeResolver::new(
-                self.query_cache.clone(),
-                crate::dns::IpStrategy::Ipv4AndIpv6,
-                "system",
-            )));
+            self.default_resolver = Some(super::guard::real_only(
+                Arc::new(SharedNativeResolver::new(
+                    self.query_cache.clone(),
+                    crate::dns::IpStrategy::Ipv4AndIpv6,
+                    "system",
+                )),
+                self.forbidden.clone(),
+            ));
         }
         self.default_resolver.clone().unwrap()
     }
@@ -990,6 +995,17 @@ pub async fn build_dns_registry_with_policy_state(
 ) -> std::io::Result<DnsRegistry> {
     let mut registry = DnsRegistry::with_policy_state(policy_state);
 
+    registry.forbidden = groups
+        .iter()
+        .filter_map(|g| g.fake_ip.as_ref())
+        .flat_map(|o| {
+            [o.ipv4_range.as_deref(), o.ipv6_range.as_deref()]
+                .into_iter()
+                .flatten()
+        })
+        .map(|s| s.parse().map_err(std::io::Error::other))
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into();
     for group in groups {
         let resolver = if group.final_server.is_some()
             || !group.rules.is_empty()
@@ -998,6 +1014,19 @@ pub async fn build_dns_registry_with_policy_state(
             build_policy_resolver(&group, &registry, policy_state).await?
         } else {
             build_resolver_from_specs(&group.specs, &registry, &group.name).await?
+        };
+        let resolver = super::guard::real_only(resolver, registry.forbidden.clone());
+        let resolver = if let Some(options) = group.fake_ip {
+            let pool = policy_state.fake_pool(&group.name, &options)?;
+            let context = Arc::new(crate::dns::fake_ip::FakeDnsContext::with_pool(
+                options,
+                resolver.clone(),
+                pool,
+            )?);
+            Arc::new(crate::dns::fake_ip::FakeDnsResolver::new(resolver, context))
+                as Arc<dyn Resolver>
+        } else {
+            resolver
         };
         registry.register(group.name, resolver);
     }
@@ -2001,6 +2030,7 @@ mod tests {
         let mut upstream = make_spec("udp://192.0.2.53");
         upstream.tag = Some("policy-final".to_string());
         let group = ExpandedDnsGroup {
+            fake_ip: None,
             name: "policy-dns".to_string(),
             specs: vec![upstream],
             final_server: Some("policy-final".to_string()),
@@ -2048,6 +2078,7 @@ mod tests {
         };
         let mut registry = build_dns_registry(vec![group]).await.unwrap();
         let config = DnsConfig {
+            fake_ip: None,
             servers: NoneOrSome::One(DnsServerSpec::Simple("policy-dns".to_string())),
             final_server: None,
             rules: Vec::new(),
@@ -2087,6 +2118,7 @@ mod tests {
         let mut bootstrap_upstream = make_spec("udp://192.0.2.53");
         bootstrap_upstream.tag = Some("fallback".to_string());
         let bootstrap_group = ExpandedDnsGroup {
+            fake_ip: None,
             name: "bootstrap-dns".to_string(),
             specs: vec![bootstrap_upstream],
             final_server: Some("fallback".to_string()),
@@ -2107,6 +2139,7 @@ mod tests {
         let mut target = make_spec("https://resolver.example/dns-query");
         target.bootstrap_url = Some("bootstrap-dns".to_string());
         let target_group = ExpandedDnsGroup {
+            fake_ip: None,
             name: "target-dns".to_string(),
             specs: vec![target],
             final_server: None,

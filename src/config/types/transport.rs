@@ -64,7 +64,18 @@ impl Default for TcpConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerQuicConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_source: Option<String>,
+    #[serde(skip)]
+    pub certificate_binding: Option<std::sync::Arc<crate::certificates::Source>>,
+    #[serde(
+        default,
+        skip_serializing_if = "super::tls::TlsKeyExchangeGroups::is_default"
+    )]
+    pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cert: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
     #[serde(alias = "alpn_protocol", default)]
     pub alpn_protocols: NoneOrSome<String>,
@@ -79,6 +90,11 @@ pub struct ServerQuicConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ClientQuicConfig {
+    #[serde(
+        default,
+        skip_serializing_if = "super::tls::TlsKeyExchangeGroups::is_default"
+    )]
+    pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
     #[serde(default = "default_true")]
     pub verify: bool,
     /// Use the operating system's trust policy instead of shoes' bundled
@@ -100,6 +116,7 @@ pub struct ClientQuicConfig {
 impl Default for ClientQuicConfig {
     fn default() -> Self {
         Self {
+            key_exchange_groups: Default::default(),
             verify: true,
             use_native_roots: false,
             server_fingerprints: NoneOrSome::Unspecified,

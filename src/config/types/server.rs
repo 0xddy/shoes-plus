@@ -319,6 +319,8 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RealityServerConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa65_seed: Option<String>,
     /// X25519 private key (32 bytes, base64url encoded)
     pub private_key: String,
 
@@ -368,7 +370,18 @@ pub struct RealityServerConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TlsServerConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_source: Option<String>,
+    #[serde(skip)]
+    pub certificate_binding: Option<std::sync::Arc<crate::certificates::Source>>,
+    #[serde(
+        default,
+        skip_serializing_if = "super::tls::TlsKeyExchangeGroups::is_default"
+    )]
+    pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cert: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
     #[serde(alias = "alpn_protocol", default)]
     pub alpn_protocols: NoneOrSome<String>,
@@ -409,6 +422,7 @@ pub struct TlsServerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShadowTlsServerConfig {
     pub password: String,
     pub handshake: ShadowTlsServerHandshakeConfig,
@@ -697,6 +711,8 @@ fn default_hysteria2_masquerade_content_type() -> String {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ServerProxyConfig {
+    Wireguard(super::wireguard::WireguardServerConfig),
+    Xhttp(super::xhttp::XhttpServerConfig),
     Http {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
@@ -732,6 +748,22 @@ pub enum ServerProxyConfig {
     },
     Vless {
         user_id: String,
+        #[serde(
+            default,
+            skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled"
+        )]
+        decryption: super::vless::VlessEncryptionSetting,
+        #[serde(
+            default,
+            rename = "encryption",
+            skip_serializing,
+            deserialize_with = "super::vless::reject_server_encryption"
+        )]
+        _invalid_encryption: (),
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        vision: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encryption_limits: Option<super::vless::VlessEncryptionLimits>,
         #[serde(default = "default_true")]
         udp_enabled: bool,
         /// Fallback destination for failed authentication (optional)
@@ -880,6 +912,7 @@ pub enum ServerProxyConfig {
 impl std::fmt::Display for ServerProxyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Wireguard(_) => write!(f, "WireGuard"),
             Self::Http { .. } => write!(f, "HTTP"),
             Self::Socks { .. } => write!(f, "SOCKS"),
             Self::Shadowsocks { .. } => write!(f, "Shadowsocks"),
@@ -915,6 +948,7 @@ impl std::fmt::Display for ServerProxyConfig {
                 write!(f, "{}", parts.join("+"))
             }
             Self::Vmess { .. } => write!(f, "Vmess"),
+            Self::Xhttp(_) => write!(f, "XHTTP"),
             Self::Websocket { .. } => write!(f, "Websocket"),
             Self::PortForward { .. } => write!(f, "Portforward"),
             Self::Hysteria2 { .. } => write!(f, "Hysteria2"),
@@ -994,6 +1028,10 @@ mod tests {
             )
             .into(),
             protocol: ServerProxyConfig::Vless {
+                decryption: Default::default(),
+                vision: false,
+                _invalid_encryption: (),
+                encryption_limits: None,
                 user_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
                 udp_enabled: true,
                 fallback: None,
@@ -1001,6 +1039,9 @@ mod tests {
             transport: Transport::Quic,
             tcp_settings: None,
             quic_settings: Some(ServerQuicConfig {
+                certificate_source: None,
+                certificate_binding: None,
+                key_exchange_groups: Default::default(),
                 cert: "server.crt".to_string(),
                 key: "server.key".to_string(),
                 alpn_protocols: NoneOrSome::Some(vec!["h3".to_string()]),
@@ -1042,6 +1083,9 @@ mod tests {
         tls_targets.insert(
             "example.com".to_string(),
             TlsServerConfig {
+                certificate_source: None,
+                certificate_binding: None,
+                key_exchange_groups: Default::default(),
                 cert: "example.crt".to_string(),
                 key: "example.key".to_string(),
                 alpn_protocols: NoneOrSome::Some(vec!["h2".to_string(), "http/1.1".to_string()]),
@@ -1062,6 +1106,9 @@ mod tests {
             protocol: ServerProxyConfig::Tls {
                 tls_targets,
                 default_tls_target: Some(Box::new(TlsServerConfig {
+                    certificate_source: None,
+                    certificate_binding: None,
+                    key_exchange_groups: Default::default(),
                     cert: "default.crt".to_string(),
                     key: "default.key".to_string(),
                     alpn_protocols: NoneOrSome::None,
@@ -1168,6 +1215,9 @@ mod tests {
             transport: Transport::Quic,
             tcp_settings: None,
             quic_settings: Some(ServerQuicConfig {
+                certificate_source: None,
+                certificate_binding: None,
+                key_exchange_groups: Default::default(),
                 cert: "hysteria.crt".to_string(),
                 key: "hysteria.key".to_string(),
                 alpn_protocols: NoneOrSome::One("hysteria".to_string()),
@@ -1193,6 +1243,9 @@ mod tests {
             transport: Transport::Quic,
             tcp_settings: None,
             quic_settings: Some(ServerQuicConfig {
+                certificate_source: None,
+                certificate_binding: None,
+                key_exchange_groups: Default::default(),
                 cert: "tuic.crt".to_string(),
                 key: "tuic.key".to_string(),
                 alpn_protocols: NoneOrSome::None,

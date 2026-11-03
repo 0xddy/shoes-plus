@@ -36,7 +36,7 @@ type ParseFn = fn(&[u8]) -> std::io::Result<Option<(NetLocation, usize)>>;
 
 struct AddressCodec {
     parse: ParseFn,
-    write: fn(&mut [u8], &SocketAddr) -> usize,
+    write: fn(&mut [u8], &NetLocation) -> std::io::Result<usize>,
 }
 
 const UOT_ADDR_CODEC: AddressCodec = AddressCodec {
@@ -51,7 +51,12 @@ const SOCKS_ADDR_CODEC: AddressCodec = AddressCodec {
 
 const VLESS_PACKET_ADDR_CODEC: AddressCodec = AddressCodec {
     parse: parse_vless_packet_address,
-    write: write_vless_packet_address,
+    write: |buf, location| {
+        let addr = location
+            .to_socket_addr_nonblocking()
+            .ok_or_else(|| std::io::Error::other("VLESS packetaddr requires an IP address"))?;
+        Ok(write_vless_packet_address(buf, &addr))
+    },
 };
 
 fn parse_vless_packet_address(data: &[u8]) -> std::io::Result<Option<(NetLocation, usize)>> {
@@ -313,7 +318,10 @@ impl<S: AsyncStream> AsyncWriteSourcedMessage for PacketAddrStream<S> {
             ))));
         }
 
-        let offset = (this.codec.write)(&mut this.write_buf, source);
+        let offset = (this.codec.write)(
+            &mut this.write_buf,
+            &NetLocation::from_ip_addr(source.ip(), source.port()),
+        )?;
 
         // Write length prefix (u16be)
         let len_bytes = (buf.len() as u16).to_be_bytes();
@@ -495,12 +503,16 @@ mod tests {
     }
 
     fn encode_packet(
-        write_addr: fn(&mut [u8], &SocketAddr) -> usize,
+        write_addr: fn(&mut [u8], &NetLocation) -> std::io::Result<usize>,
         addr: &SocketAddr,
         payload: &[u8],
     ) -> Vec<u8> {
         let mut frame = vec![0u8; 64 + payload.len()];
-        let addr_len = write_addr(&mut frame, addr);
+        let addr_len = write_addr(
+            &mut frame,
+            &NetLocation::from_ip_addr(addr.ip(), addr.port()),
+        )
+        .unwrap();
         frame[addr_len..addr_len + 2].copy_from_slice(&(payload.len() as u16).to_be_bytes());
         frame[addr_len + 2..addr_len + 2 + payload.len()].copy_from_slice(payload);
         frame.truncate(addr_len + 2 + payload.len());
@@ -510,14 +522,14 @@ mod tests {
     #[test]
     fn vless_packetaddr_codec_matches_v2fly_ip_wire() {
         let ipv4 = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 5353));
-        let ipv4_wire = encode_packet(write_vless_packet_address, &ipv4, b"v4");
+        let ipv4_wire = encode_packet(VLESS_PACKET_ADDR_CODEC.write, &ipv4, b"v4");
         assert_eq!(ipv4_wire, [1, 192, 0, 2, 1, 0x14, 0xe9, 0, 2, b'v', b'4']);
         let (ipv4_location, ipv4_len) = parse_vless_packet_address(&ipv4_wire).unwrap().unwrap();
         assert_eq!(ipv4_location.to_socket_addr_nonblocking(), Some(ipv4));
         assert_eq!(ipv4_len, 7);
 
         let ipv6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 443));
-        let ipv6_wire = encode_packet(write_vless_packet_address, &ipv6, b"v6");
+        let ipv6_wire = encode_packet(VLESS_PACKET_ADDR_CODEC.write, &ipv6, b"v6");
         assert_eq!(ipv6_wire[0], 2);
         let (ipv6_location, ipv6_len) = parse_vless_packet_address(&ipv6_wire).unwrap().unwrap();
         assert_eq!(ipv6_location.to_socket_addr_nonblocking(), Some(ipv6));
@@ -536,7 +548,7 @@ mod tests {
             poll_fn(|cx| Pin::new(&mut stream).poll_flush_message(cx))
                 .await
                 .unwrap();
-            let expected = encode_packet(write_vless_packet_address, &target, payload);
+            let expected = encode_packet(VLESS_PACKET_ADDR_CODEC.write, &target, payload);
             let mut wire = vec![0; expected.len()];
             peer.read_exact(&mut wire).await.unwrap();
             assert_eq!(wire, expected);

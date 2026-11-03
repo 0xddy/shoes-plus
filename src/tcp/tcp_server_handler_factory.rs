@@ -202,6 +202,9 @@ impl std::fmt::Debug for ReplayScopedTcpServerHandler {
 
 #[async_trait::async_trait]
 impl TcpServerHandler for ReplayScopedTcpServerHandler {
+    async fn serve_http3(&self, connection: quinn::Connection) -> std::io::Result<()> {
+        self.inner.serve_http3(connection).await
+    }
     async fn setup_server_stream(
         &self,
         server_stream: Box<dyn crate::async_stream::AsyncStream>,
@@ -222,10 +225,27 @@ pub(crate) fn create_tcp_server_handler_with_replay_state(
     replay_state: &InboundReplayScope,
 ) -> Box<dyn TcpServerHandler> {
     let handler: Box<dyn TcpServerHandler> = match server_proxy_config {
-        ServerProxyConfig::Http { username, password } => Box::new(HttpTcpServerHandler::new(
-            create_auth_credentials(username, password),
-            client_proxy_selector.clone(),
-        )),
+        ServerProxyConfig::Xhttp(config) => {
+            let inner = create_tcp_server_handler_with_replay_state(
+                *config.protocol.clone(),
+                client_proxy_selector,
+                resolver,
+                bind_ip,
+                users,
+                replay_state,
+            );
+            Box::new(
+                crate::xhttp::XhttpServer::new(config, inner.into(), resolver, users.is_some())
+                    .expect("validated XHTTP config"),
+            )
+        }
+        ServerProxyConfig::Http { username, password } => Box::new(
+            HttpTcpServerHandler::new(
+                create_auth_credentials(username, password),
+                client_proxy_selector.clone(),
+            )
+            .with_resolver(resolver.clone()),
+        ),
         ServerProxyConfig::Socks {
             username,
             password,
@@ -260,15 +280,16 @@ pub(crate) fn create_tcp_server_handler_with_replay_state(
             config,
             udp_enabled,
         } => match config {
-            ShadowsocksConfig::Legacy { cipher, password } => {
-                Box::new(ShadowsocksTcpHandler::new_server(
+            ShadowsocksConfig::Legacy { cipher, password } => Box::new(
+                ShadowsocksTcpHandler::new_server(
                     cipher,
                     &password,
                     udp_enabled,
                     client_proxy_selector.clone(),
                     resolver.clone(),
-                ))
-            }
+                )
+                .with_salt_filter(replay_state.shadowsocks_salts()),
+            ),
             ShadowsocksConfig::Aead2022 {
                 cipher,
                 key_bytes,
@@ -320,15 +341,33 @@ pub(crate) fn create_tcp_server_handler_with_replay_state(
         )),
         ServerProxyConfig::Vless {
             user_id,
+            decryption,
+            encryption_limits,
+            vision,
             udp_enabled,
             fallback,
-        } => Box::new(VlessTcpServerHandler::new(
-            resolve_uuid_users(users, &user_id),
-            udp_enabled,
-            client_proxy_selector.clone(),
-            resolver.clone(),
-            fallback,
-        )),
+            ..
+        } => Box::new(
+            VlessTcpServerHandler::new(
+                resolve_uuid_users(users, &user_id),
+                udp_enabled,
+                client_proxy_selector.clone(),
+                resolver.clone(),
+                fallback,
+            )
+            .with_encryption(
+                (!decryption.is_disabled()).then(|| {
+                    Arc::new(
+                        crate::vless::encryption::ServerEncryption::new(
+                            decryption.as_str(),
+                            encryption_limits.unwrap_or_default(),
+                        )
+                        .expect("validated VLESS decryption"),
+                    )
+                }),
+                vision,
+            ),
+        ),
         ServerProxyConfig::Trojan {
             password,
             shadowsocks,
@@ -517,6 +556,9 @@ fn create_tls_server_target(
     replay_state: &InboundReplayScope,
 ) -> TlsServerTarget {
     let TlsServerConfig {
+        key_exchange_groups,
+        certificate_source: _,
+        certificate_binding,
         cert,
         key,
         alpn_protocols,
@@ -549,16 +591,26 @@ fn create_tls_server_target(
         }
         naive_alpn
     } else {
-        alpn_protocols.into_vec()
+        match &protocol {
+            ServerProxyConfig::Xhttp(config) => config
+                .tls_alpn(&alpn_protocols)
+                .expect("validated XHTTP ALPN"),
+            _ => alpn_protocols.into_vec(),
+        }
     };
 
-    let server_config = Arc::new(create_server_config(
-        &cert_bytes,
-        &key_bytes,
-        client_ca_certs,
-        &effective_alpn,
-        &client_fingerprints.into_vec(),
-    ));
+    let server_config = Arc::new(
+        crate::rustls_config_util::try_create_server_config_with_source(
+            &cert_bytes,
+            &key_bytes,
+            client_ca_certs,
+            &effective_alpn,
+            &client_fingerprints.into_vec(),
+            &key_exchange_groups,
+            certificate_binding.as_ref(),
+        )
+        .expect("validated server TLS configuration"),
+    );
 
     // Compute effective selector: if override_rules exist, create new selector; otherwise use parent's
     let effective_selector = if !override_rules.is_empty() {
@@ -593,6 +645,7 @@ fn create_tls_server_target(
             user_id,
             udp_enabled,
             fallback,
+            ..
         } = &protocol
         {
             InnerProtocol::VisionVless(VisionVlessConfig {
@@ -616,6 +669,7 @@ fn create_tls_server_target(
     };
 
     TlsServerTarget::Tls {
+        certificate_source: certificate_binding,
         server_config,
         effective_selector,
         inner_protocol,
@@ -702,6 +756,7 @@ fn create_reality_server_target(
     replay_state: &InboundReplayScope,
 ) -> TlsServerTarget {
     let RealityServerConfig {
+        mldsa65_seed,
         private_key,
         short_ids,
         dest,
@@ -763,6 +818,7 @@ fn create_reality_server_target(
             user_id,
             udp_enabled,
             fallback,
+            ..
         } = &protocol
         {
             InnerProtocol::VisionVless(VisionVlessConfig {
@@ -807,6 +863,11 @@ fn create_reality_server_target(
     };
 
     TlsServerTarget::Reality(RealityServerTarget {
+        mldsa65_key: mldsa65_seed
+            .as_deref()
+            .map(crate::reality::mldsa65_signing_key)
+            .transpose()
+            .expect("validated REALITY signing seed"),
         private_key: private_key_bytes,
         short_ids: short_id_bytes,
         dest,

@@ -44,24 +44,29 @@ const COMMAND_UDP: u8 = 2;
 const COMMAND_MUX: u8 = 3; // MUX/XUDP mode
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum DataCipher {
+pub(crate) enum DataCipher {
     Any,
     Aes128Gcm,
     ChaCha20Poly1305,
     None,
 }
 
-impl From<&str> for DataCipher {
-    fn from(name: &str) -> Self {
-        match name {
+impl TryFrom<&str> for DataCipher {
+    type Error = std::io::Error;
+
+    fn try_from(name: &str) -> Result<Self, Self::Error> {
+        Ok(match name {
             "" | "any" => DataCipher::Any,
             "aes-128-gcm" => DataCipher::Aes128Gcm,
             "chacha20-poly1305" | "chacha20-ietf-poly1305" => DataCipher::ChaCha20Poly1305,
             "none" => DataCipher::None,
             _ => {
-                panic!("Unknown cipher: {name}");
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("unsupported VMess cipher: {name}"),
+                ));
             }
-        }
+        })
     }
 }
 
@@ -85,9 +90,23 @@ const AUTH_ID_CLOCK_SKEW: Duration = Duration::from_secs(120);
 /// filter is one entry per *admitted* connection rather than one per packet off the
 /// wire.
 const _: () = assert!(
-    VMESS_AUTH_ID_WINDOW.as_secs() == 2 * AUTH_ID_CLOCK_SKEW.as_secs(),
-    "an auth id stays admissible for two skews, so it must be remembered for two"
+    VMESS_AUTH_ID_WINDOW.as_secs() > 2 * AUTH_ID_CLOCK_SKEW.as_secs(),
+    "retain the entire inclusive timestamp window at one-second resolution"
 );
+
+pub(super) fn unix_time_secs(time: SystemTime) -> std::io::Result<u64> {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .map_err(|_| std::io::Error::other("system clock is before the Unix epoch"))
+}
+
+fn random_auth_id_timestamp() -> std::io::Result<u64> {
+    let now = unix_time_secs(SystemTime::now())?;
+    Ok(rand::rng().random_range(
+        now.saturating_sub(AUTH_ID_CLOCK_SKEW.as_secs())
+            ..=now.saturating_add(AUTH_ID_CLOCK_SKEW.as_secs()),
+    ))
+}
 
 pub struct VmessTcpServerHandler {
     data_cipher: DataCipher,
@@ -154,7 +173,7 @@ impl VmessTcpServerHandler {
         auth_ids: VmessAuthIdFilter,
     ) -> Self {
         Self {
-            data_cipher: cipher_name.into(),
+            data_cipher: DataCipher::try_from(cipher_name).expect("validated VMess cipher"),
             users,
             udp_enabled,
             proxy_selector,
@@ -193,7 +212,7 @@ impl TcpServerHandler for VmessTcpServerHandler {
         // Judged here rather than in the registry, so that a user we do recognise is
         // told their clock is wrong instead of being reported as a stranger.
         let time_secs = identity.timestamp;
-        let current_time_secs = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let current_time_secs = unix_time_secs(SystemTime::now())?;
         let time_delta = time_secs.abs_diff(current_time_secs);
         if time_delta > AUTH_ID_CLOCK_SKEW.as_secs() {
             return Err(std::io::Error::new(
@@ -419,7 +438,6 @@ impl TcpServerHandler for VmessTcpServerHandler {
 
         let mut check_bytes = [0u8; 4];
         header_reader.read_slice_into(&mut check_bytes)?;
-        log::trace!("VMess check_bytes: {:?}", check_bytes);
 
         let expected_check_value = u32::from_be_bytes(check_bytes[0..4].try_into().unwrap());
         let actual_check_value = fnv_hasher.finish();
@@ -813,7 +831,7 @@ impl VmessTcpClientHandler {
         let aead_encrypting_key = CipherEncryptingKey::ecb(unbound_key).unwrap();
 
         Self {
-            data_cipher: cipher_name.into(),
+            data_cipher: DataCipher::try_from(cipher_name).expect("validated VMess cipher"),
             aead_encrypting_key,
             instruction_key,
             udp_enabled,
@@ -830,9 +848,7 @@ impl TcpClientHandler for VmessTcpClientHandler {
     ) -> std::io::Result<TcpClientSetupResult> {
         // AEAD allows 120 second delta from the current time.
         // See authid.go in v2ray-core.
-        let random_delta: u64 = rand::rng().random_range(0..241);
-        let time_secs: u64 =
-            SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs() - 120u64 + random_delta;
+        let time_secs = random_auth_id_timestamp()?;
 
         let mut aead_bytes = [0u8; 16];
         let time_bytes = time_secs.to_be_bytes();
@@ -1113,9 +1129,7 @@ impl VmessTcpClientHandler {
         // Same as TCP setup but with command=2 and is_udp=true for VmessStream.
 
         // AEAD allows 120 second delta from the current time.
-        let random_delta: u64 = rand::rng().random_range(0..241);
-        let time_secs: u64 =
-            SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs() - 120u64 + random_delta;
+        let time_secs = random_auth_id_timestamp()?;
 
         let mut aead_bytes = [0u8; 16];
         let time_bytes = time_secs.to_be_bytes();

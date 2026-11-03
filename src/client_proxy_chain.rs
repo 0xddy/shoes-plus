@@ -40,7 +40,7 @@ use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::config::{ClientChainSelectionConfig, DEFAULT_URLTEST_IDLE_TIMEOUT_MILLIS};
-use crate::crypto::{CryptoConnection, CryptoTlsStream, perform_crypto_handshake};
+use crate::crypto::{CryptoConnection, CryptoTlsStream, TlsReadMode};
 use crate::resolver::{LateBoundResolver, Resolver, resolve_addresses};
 use crate::tcp::proxy_connector::ProxyConnector;
 use crate::tcp::socket_connector::SocketConnector;
@@ -119,8 +119,8 @@ fn proxy_udp_target(proxy: &dyn ProxyConnector, target: ResolvedLocation) -> Res
 /// so an authentication/protocol failure is not misclassified as an address
 /// connect failure for the same proxy.
 fn connect_tcp_layers<'a>(
-    entry: &'a InitialHopEntry,
-    subsequent_proxies: &'a [&'a dyn ProxyConnector],
+    entry: &'a RouteStart,
+    subsequent_proxies: &'a [Arc<dyn ProxyConnector>],
     target: &'a ResolvedLocation,
     resolver: &'a Arc<dyn Resolver>,
     observe_final_write_handshake: bool,
@@ -128,7 +128,7 @@ fn connect_tcp_layers<'a>(
     Box::pin(async move {
         let Some((proxy, prefix)) = subsequent_proxies.split_last() else {
             return match entry {
-                InitialHopEntry::Direct(socket) => {
+                RouteStart::Direct(socket) => {
                     let stream = socket.connect(resolver, target).await?;
                     Ok((
                         TcpClientSetupResult {
@@ -138,9 +138,27 @@ fn connect_tcp_layers<'a>(
                         None,
                     ))
                 }
-                InitialHopEntry::Proxy { socket, proxy } => {
+                RouteStart::Proxy { socket, proxy } => {
+                    let target = &proxy.prepare_target(target.clone(), resolver).await?;
+                    let start = observe_final_write_handshake.then(Instant::now);
+                    if let Some(stream) = proxy.try_reuse_tcp_stream(target).await? {
+                        return Ok((stream, start));
+                    }
                     let proxy_location = proxy.proxy_location().into();
-                    let stream = socket.connect(resolver, &proxy_location).await?;
+                    let stream: Box<dyn AsyncStream> = if let Some(client) = proxy.xhttp_client() {
+                        Box::new(
+                            client
+                                .open(PrefixDialer::new(
+                                    RouteStart::Direct(socket.clone()),
+                                    &[],
+                                    vec![proxy_location],
+                                    resolver,
+                                ))
+                                .await?,
+                        )
+                    } else {
+                        socket.connect(resolver, &proxy_location).await?
+                    };
                     if observe_final_write_handshake {
                         proxy
                             .setup_tcp_stream_with_write_handshake_boundary(stream, target)
@@ -155,54 +173,66 @@ fn connect_tcp_layers<'a>(
             };
         };
 
-        let candidates = preceding_hop_targets(*proxy, resolver).await?;
-        let mut last_error = None;
-        let mut connected_prefix = None;
-        for (index, candidate) in candidates.iter().enumerate() {
-            match connect_tcp_layers(entry, prefix, candidate, resolver, false).await {
-                Ok((setup, _)) if setup.early_data.is_none() => {
-                    if index > 0 {
-                        debug!(
-                            "Proxy {} reached via address #{} ({}) after {} failed address(es)",
-                            proxy.proxy_location(),
-                            index,
-                            candidate.location(),
-                            index
-                        );
+        let candidates = preceding_hop_targets(proxy.as_ref(), resolver).await?;
+        let stream: Box<dyn AsyncStream> = if let Some(client) = proxy.xhttp_client() {
+            Box::new(
+                client
+                    .open(PrefixDialer::new(
+                        entry.clone(),
+                        prefix,
+                        candidates,
+                        resolver,
+                    ))
+                    .await?,
+            )
+        } else {
+            let mut last_error = None;
+            let mut connected_prefix = None;
+            for (index, candidate) in candidates.iter().enumerate() {
+                match connect_tcp_layers(entry, prefix, candidate, resolver, false).await {
+                    Ok((setup, _)) if setup.early_data.is_none() => {
+                        if index > 0 {
+                            debug!(
+                                "Proxy {} reached via address #{} ({}) after {} failed address(es)",
+                                proxy.proxy_location(),
+                                index,
+                                candidate.location(),
+                                index
+                            );
+                        }
+                        connected_prefix = Some(setup.client_stream);
+                        break;
                     }
-                    connected_prefix = Some(setup.client_stream);
-                    break;
-                }
-                Ok((setup, _)) => {
-                    let length = setup.early_data.as_ref().map_or(0, Vec::len);
-                    last_error = Some(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "Unexpected early data ({length} bytes) before proxy {}",
-                            proxy.proxy_location()
-                        ),
-                    ));
-                }
-                Err(error) => {
-                    debug!(
-                        "Proxy {} address {} failed through its detour: {}, trying next",
-                        proxy.proxy_location(),
-                        candidate.location(),
-                        error
-                    );
-                    last_error = Some(error);
+                    Ok((setup, _)) => {
+                        let length = setup.early_data.as_ref().map_or(0, Vec::len);
+                        last_error = Some(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "Unexpected early data ({length} bytes) before proxy {}",
+                                proxy.proxy_location()
+                            ),
+                        ));
+                    }
+                    Err(error) => {
+                        debug!(
+                            "Proxy {} address {} failed through its detour: {}, trying next",
+                            proxy.proxy_location(),
+                            candidate.location(),
+                            error
+                        );
+                        last_error = Some(error);
+                    }
                 }
             }
-        }
-        let stream = connected_prefix.ok_or_else(|| {
-            last_error.unwrap_or_else(|| {
-                std::io::Error::other(format!(
-                    "No resolved address succeeded for proxy {}",
-                    proxy.proxy_location()
-                ))
-            })
-        })?;
-
+            connected_prefix.ok_or_else(|| {
+                last_error.unwrap_or_else(|| {
+                    std::io::Error::other(format!(
+                        "No resolved address succeeded for proxy {}",
+                        proxy.proxy_location()
+                    ))
+                })
+            })?
+        };
         if observe_final_write_handshake {
             proxy
                 .setup_tcp_stream_with_write_handshake_boundary(stream, target)
@@ -258,6 +288,104 @@ impl InitialHopEntry {
     }
 }
 
+#[derive(Clone, Debug)]
+enum RouteStart {
+    Direct(Arc<dyn SocketConnector>),
+    Proxy {
+        socket: Arc<dyn SocketConnector>,
+        proxy: Arc<dyn ProxyConnector>,
+    },
+}
+
+impl From<InitialHopEntry> for RouteStart {
+    fn from(entry: InitialHopEntry) -> Self {
+        match entry {
+            InitialHopEntry::Direct(socket) => Self::Direct(socket.into()),
+            InitialHopEntry::Proxy { socket, proxy } => Self::Proxy {
+                socket: socket.into(),
+                proxy: proxy.into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PrefixDialer {
+    key: crate::tcp::carrier_dialer::RouteKey,
+    start: RouteStart,
+    prefix: Vec<Arc<dyn ProxyConnector>>,
+    targets: Vec<ResolvedLocation>,
+    resolver: Arc<dyn Resolver>,
+}
+
+impl PrefixDialer {
+    fn new(
+        start: RouteStart,
+        prefix: &[Arc<dyn ProxyConnector>],
+        targets: Vec<ResolvedLocation>,
+        resolver: &Arc<dyn Resolver>,
+    ) -> Arc<Self> {
+        let mut ids = vec![Arc::as_ptr(resolver) as *const () as usize];
+        match &start {
+            RouteStart::Direct(socket) => ids.push(Arc::as_ptr(socket) as *const () as usize),
+            RouteStart::Proxy { socket, proxy } => {
+                ids.push(Arc::as_ptr(socket) as *const () as usize);
+                ids.push(Arc::as_ptr(proxy) as *const () as usize);
+            }
+        }
+        ids.extend(
+            prefix
+                .iter()
+                .map(|hop| Arc::as_ptr(hop) as *const () as usize),
+        );
+        Arc::new(Self {
+            key: crate::tcp::carrier_dialer::RouteKey(ids),
+            start,
+            prefix: prefix.to_vec(),
+            targets,
+            resolver: resolver.clone(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::tcp::carrier_dialer::CarrierDialer for PrefixDialer {
+    fn route_key(&self) -> &crate::tcp::carrier_dialer::RouteKey {
+        &self.key
+    }
+
+    async fn open_stream(&self) -> std::io::Result<Box<dyn AsyncStream>> {
+        let mut last_error = None;
+        for target in &self.targets {
+            match connect_tcp_layers(&self.start, &self.prefix, target, &self.resolver, false).await
+            {
+                Ok((setup, _)) if setup.early_data.is_none() => return Ok(setup.client_stream),
+                Ok(_) => {
+                    last_error = Some(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unexpected early data from XHTTP detour",
+                    ))
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| std::io::Error::other("XHTTP detour has no destination")))
+    }
+
+    async fn open_quic(&self) -> std::io::Result<crate::tcp::carrier_dialer::QuicCarrier> {
+        if let RouteStart::Direct(socket) = &self.start
+            && self.prefix.is_empty()
+            && let [target] = self.targets.as_slice()
+        {
+            return socket.open_quic_carrier(&self.resolver, target).await;
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "HTTP/3 requires a first-hop QUIC carrier",
+        ))
+    }
+}
+
 /// A chain of proxy hops with paired initial hop entries.
 ///
 /// Structure:
@@ -266,13 +394,13 @@ impl InitialHopEntry {
 pub struct ClientProxyChain {
     /// Initial hop pool: each entry is either Direct or Proxy.
     /// Socket and proxy are paired and selected together.
-    initial_hop: Vec<InitialHopEntry>,
+    initial_hop: Vec<RouteStart>,
     /// Round-robin index for initial hop selection.
     initial_hop_next_index: AtomicU32,
 
     /// Protocol connectors for subsequent hops (hops 1+).
     /// Outer vec = hops, inner vec = round-robin pool per hop.
-    subsequent_hops: Vec<Vec<Box<dyn ProxyConnector>>>,
+    subsequent_hops: Vec<Vec<Arc<dyn ProxyConnector>>>,
     /// Round-robin indices for each subsequent hop's pool.
     subsequent_next_indices: Vec<AtomicU32>,
 
@@ -352,9 +480,12 @@ impl ClientProxyChain {
         let subsequent_next_indices = subsequent_hops.iter().map(|_| AtomicU32::new(0)).collect();
 
         Self {
-            initial_hop,
+            initial_hop: initial_hop.into_iter().map(RouteStart::from).collect(),
             initial_hop_next_index: AtomicU32::new(0),
-            subsequent_hops,
+            subsequent_hops: subsequent_hops
+                .into_iter()
+                .map(|hop| hop.into_iter().map(Arc::from).collect())
+                .collect(),
             subsequent_next_indices,
             udp_final_hop_indices,
             udp_final_hop_next_index: AtomicU32::new(0),
@@ -382,7 +513,7 @@ impl ClientProxyChain {
         }
         self.initial_hop
             .iter()
-            .all(|entry| matches!(entry, InitialHopEntry::Direct(_)))
+            .all(|entry| matches!(entry, RouteStart::Direct(_)))
     }
 
     /// Returns the bind_interface from a direct-only chain.
@@ -393,13 +524,13 @@ impl ClientProxyChain {
         }
         // All entries should have the same bind_interface, return from the first.
         self.initial_hop.first().and_then(|entry| match entry {
-            InitialHopEntry::Direct(socket) => socket.bind_interface(),
-            InitialHopEntry::Proxy { .. } => None,
+            RouteStart::Direct(socket) => socket.bind_interface(),
+            RouteStart::Proxy { .. } => None,
         })
     }
 
     /// Select an initial hop entry (round-robin).
-    fn select_initial_hop_entry(&self) -> &InitialHopEntry {
+    fn select_initial_hop_entry(&self) -> &RouteStart {
         if self.initial_hop.len() == 1 {
             &self.initial_hop[0]
         } else {
@@ -409,17 +540,17 @@ impl ClientProxyChain {
     }
 
     /// Select proxy connectors for subsequent hops (round-robin per hop).
-    fn select_subsequent_proxies(&self) -> Vec<&dyn ProxyConnector> {
+    fn select_subsequent_proxies(&self) -> Vec<Arc<dyn ProxyConnector>> {
         self.subsequent_hops
             .iter()
             .enumerate()
             .map(|(i, hop)| {
                 if hop.len() == 1 {
-                    hop[0].as_ref()
+                    hop[0].clone()
                 } else {
                     let idx =
                         self.subsequent_next_indices[i].fetch_add(1, Ordering::Relaxed) as usize;
-                    hop[idx % hop.len()].as_ref()
+                    hop[idx % hop.len()].clone()
                 }
             })
             .collect()
@@ -516,11 +647,11 @@ impl ClientProxyChain {
             );
 
             match entry {
-                InitialHopEntry::Direct(socket) => {
+                RouteStart::Direct(socket) => {
                     debug!("Chain UDP: Direct connection (native UDP)");
                     socket.connect_udp_bidirectional(resolver, target).await
                 }
-                InitialHopEntry::Proxy { socket, proxy } => {
+                RouteStart::Proxy { socket, proxy } => {
                     debug!(
                         "Chain UDP: Proxy {} (UDP, no subsequent)",
                         proxy.proxy_location()
@@ -537,7 +668,21 @@ impl ClientProxyChain {
                         proxy.setup_native_udp(stream, target).await
                     } else {
                         let proxy_loc = proxy.proxy_location().into();
-                        let stream = socket.connect(resolver, &proxy_loc).await?;
+                        let stream: Box<dyn AsyncStream> =
+                            if let Some(client) = proxy.xhttp_client() {
+                                Box::new(
+                                    client
+                                        .open(PrefixDialer::new(
+                                            RouteStart::Direct(socket.clone()),
+                                            &[],
+                                            vec![proxy_loc],
+                                            resolver,
+                                        ))
+                                        .await?,
+                                )
+                            } else {
+                                socket.connect(resolver, &proxy_loc).await?
+                            };
                         proxy.setup_udp_bidirectional(stream, target).await
                     }
                 }
@@ -550,18 +695,18 @@ impl ClientProxyChain {
             let entry = self.select_initial_hop_entry();
 
             // Select intermediate hops normally (ALL entries work - they just do TCP)
-            let intermediate_proxies: Vec<&dyn ProxyConnector> = self
+            let intermediate_proxies: Vec<Arc<dyn ProxyConnector>> = self
                 .subsequent_hops
                 .iter()
                 .enumerate()
                 .take(self.subsequent_hops.len() - 1) // All but last
                 .map(|(i, hop)| {
                     if hop.len() == 1 {
-                        hop[0].as_ref()
+                        hop[0].clone()
                     } else {
                         let idx = self.subsequent_next_indices[i].fetch_add(1, Ordering::Relaxed)
                             as usize;
-                        hop[idx % hop.len()].as_ref()
+                        hop[idx % hop.len()].clone()
                     }
                 })
                 .collect();
@@ -584,55 +729,73 @@ impl ClientProxyChain {
             // candidate rebuilds the selected detour prefix, matching nested
             // ResolveDialer/ListenSerial behavior.
             let final_candidates = preceding_hop_targets(final_proxy, resolver).await?;
-            let mut last_error = None;
-            let mut connected_stream = None;
-            for (index, candidate) in final_candidates.iter().enumerate() {
-                match connect_tcp_layers(entry, &intermediate_proxies, candidate, resolver, false)
+            let stream: Box<dyn AsyncStream> = if let Some(client) = final_proxy.xhttp_client() {
+                Box::new(
+                    client
+                        .open(PrefixDialer::new(
+                            entry.clone(),
+                            &intermediate_proxies,
+                            final_candidates,
+                            resolver,
+                        ))
+                        .await?,
+                )
+            } else {
+                let mut last_error = None;
+                let mut connected_stream = None;
+                for (index, candidate) in final_candidates.iter().enumerate() {
+                    match connect_tcp_layers(
+                        entry,
+                        &intermediate_proxies,
+                        candidate,
+                        resolver,
+                        false,
+                    )
                     .await
-                {
-                    Ok((setup, _)) if setup.early_data.is_none() => {
-                        if index > 0 {
-                            debug!(
-                                "UDP proxy {} reached via address #{} ({}) after {} failed address(es)",
-                                final_proxy.proxy_location(),
-                                index,
-                                candidate.location(),
-                                index
-                            );
+                    {
+                        Ok((setup, _)) if setup.early_data.is_none() => {
+                            if index > 0 {
+                                debug!(
+                                    "UDP proxy {} reached via address #{} ({}) after {} failed address(es)",
+                                    final_proxy.proxy_location(),
+                                    index,
+                                    candidate.location(),
+                                    index
+                                );
+                            }
+                            connected_stream = Some(setup.client_stream);
+                            break;
                         }
-                        connected_stream = Some(setup.client_stream);
-                        break;
-                    }
-                    Ok((setup, _)) => {
-                        let length = setup.early_data.as_ref().map_or(0, Vec::len);
-                        last_error = Some(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "Unexpected early data ({length} bytes) before UDP proxy {}",
-                                final_proxy.proxy_location()
-                            ),
-                        ));
-                    }
-                    Err(error) => {
-                        debug!(
-                            "UDP proxy {} address {} failed through its detour: {}, trying next",
-                            final_proxy.proxy_location(),
-                            candidate.location(),
-                            error
-                        );
-                        last_error = Some(error);
+                        Ok((setup, _)) => {
+                            let length = setup.early_data.as_ref().map_or(0, Vec::len);
+                            last_error = Some(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "Unexpected early data ({length} bytes) before UDP proxy {}",
+                                    final_proxy.proxy_location()
+                                ),
+                            ));
+                        }
+                        Err(error) => {
+                            debug!(
+                                "UDP proxy {} address {} failed through its detour: {}, trying next",
+                                final_proxy.proxy_location(),
+                                candidate.location(),
+                                error
+                            );
+                            last_error = Some(error);
+                        }
                     }
                 }
-            }
-            let stream = connected_stream.ok_or_else(|| {
-                last_error.unwrap_or_else(|| {
-                    std::io::Error::other(format!(
-                        "No resolved address succeeded for UDP proxy {}",
-                        final_proxy.proxy_location()
-                    ))
-                })
-            })?;
-
+                connected_stream.ok_or_else(|| {
+                    last_error.unwrap_or_else(|| {
+                        std::io::Error::other(format!(
+                            "No resolved address succeeded for UDP proxy {}",
+                            final_proxy.proxy_location()
+                        ))
+                    })
+                })?
+            };
             debug!(
                 "Chain UDP final hop: {} (UDP)",
                 final_proxy.proxy_location()
@@ -956,6 +1119,8 @@ enum ClientChainGroupSelection {
 /// `shared_id` reuse one URLTest history, selection and background worker.
 #[derive(Clone)]
 pub struct ClientChainGroupRegistry {
+    #[cfg(unix)]
+    pub(crate) wireguard: crate::wireguard::client::DeviceRegistry,
     groups: Arc<Mutex<HashMap<String, ClientChainGroupRegistryEntry>>>,
     histories: UrlTestHistoryStore,
     probe_resolver: Arc<LateBoundResolver>,
@@ -980,6 +1145,8 @@ struct ClientChainProbeGenerationLease {
 impl Default for ClientChainGroupRegistry {
     fn default() -> Self {
         Self {
+            #[cfg(unix)]
+            wireguard: Default::default(),
             groups: Arc::new(Mutex::new(HashMap::new())),
             histories: UrlTestHistoryStore::default(),
             probe_resolver: Arc::new(LateBoundResolver::new()),
@@ -2060,9 +2227,10 @@ async fn probe_chain_http_head(
                 format!("could not create URLTest TLS client: {error}"),
             )
         })?;
-        let mut connection = CryptoConnection::new_rustls_client(client);
-        perform_crypto_handshake(&mut connection, &mut io, 16_384).await?;
-        io = Box::new(CryptoTlsStream::new(io, connection));
+        let connection = CryptoConnection::new_rustls_client(client);
+        let tls_stream =
+            CryptoTlsStream::handshake(io, connection, TlsReadMode::Stream, &[]).await?;
+        io = Box::new(tls_stream);
     }
 
     let mut request_target = url.path().to_string();
@@ -4688,7 +4856,7 @@ mod tests {
             let expected_idx = iteration % 3;
 
             match (expected_idx, entry) {
-                (0, InitialHopEntry::Proxy { proxy, .. }) => {
+                (0, super::RouteStart::Proxy { proxy, .. }) => {
                     // Entry 0: should be vmess proxy at port 1080
                     assert_eq!(
                         proxy.proxy_location().port(),
@@ -4698,7 +4866,7 @@ mod tests {
                         proxy.proxy_location().port()
                     );
                 }
-                (1, InitialHopEntry::Proxy { proxy, .. }) => {
+                (1, super::RouteStart::Proxy { proxy, .. }) => {
                     // Entry 1: should be vless proxy at port 1081
                     assert_eq!(
                         proxy.proxy_location().port(),
@@ -4708,7 +4876,7 @@ mod tests {
                         proxy.proxy_location().port()
                     );
                 }
-                (2, InitialHopEntry::Direct(_)) => {
+                (2, super::RouteStart::Direct(_)) => {
                     // Entry 2: should be direct (no proxy)
                     // This is correct - direct has no proxy to mismatch
                 }
@@ -4749,7 +4917,7 @@ mod tests {
             let expected_udp_idx = iteration % 2; // 0 or 1 in udp_initial_hop_indices
 
             match (expected_udp_idx, entry) {
-                (0, InitialHopEntry::Proxy { proxy, .. }) => {
+                (0, super::RouteStart::Proxy { proxy, .. }) => {
                     // UDP index 0 -> initial_hop[1] -> port 1081
                     assert_eq!(
                         proxy.proxy_location().port(),
@@ -4758,7 +4926,7 @@ mod tests {
                         iteration
                     );
                 }
-                (1, InitialHopEntry::Direct(_)) => {
+                (1, super::RouteStart::Direct(_)) => {
                     // UDP index 1 -> initial_hop[2] -> direct
                     // Correct!
                 }
@@ -4799,10 +4967,10 @@ mod tests {
             let entry = chain.select_initial_hop_entry();
             let expected_idx = i % 2;
             match (expected_idx, entry) {
-                (0, InitialHopEntry::Proxy { proxy, .. }) => {
+                (0, super::RouteStart::Proxy { proxy, .. }) => {
                     assert_eq!(proxy.proxy_location().port(), 1080);
                 }
-                (1, InitialHopEntry::Proxy { proxy, .. }) => {
+                (1, super::RouteStart::Proxy { proxy, .. }) => {
                     assert_eq!(proxy.proxy_location().port(), 1081);
                 }
                 _ => panic!("Unexpected entry"),

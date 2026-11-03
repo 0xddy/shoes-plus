@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::crypto::perform_crypto_handshake;
+use crate::crypto::TlsReadMode;
 use crate::crypto::{CryptoConnection, CryptoTlsStream};
 use crate::dynamic::UserRegistry;
 use crate::reality::{RealityServerTarget, setup_reality_server_stream};
@@ -57,6 +57,7 @@ pub enum InnerProtocol {
 #[allow(clippy::large_enum_variant)]
 pub enum TlsServerTarget {
     Tls {
+        certificate_source: Option<Arc<crate::certificates::Source>>,
         server_config: Arc<rustls::ServerConfig>,
         /// The effective proxy selector for this TLS target.
         /// This selector is passed to inner handlers at construction and should be used
@@ -126,23 +127,64 @@ impl TcpServerHandler for TlsServerHandler {
 
         match target {
             TlsServerTarget::Tls {
+                certificate_source,
                 server_config,
                 effective_selector,
                 inner_protocol,
             } => {
+                if parsed_client_hello.acme_alpn {
+                    let config = certificate_source
+                        .as_ref()
+                        .and_then(|source| {
+                            source.challenge_config(
+                                parsed_client_hello.requested_server_name.as_deref(),
+                            )
+                        })
+                        .ok_or_else(|| {
+                            std::io::Error::other("no pending TLS-ALPN-01 challenge for this SNI")
+                        })?;
+                    let mut connection =
+                        rustls::ServerConnection::new(config).map_err(std::io::Error::other)?;
+                    feed_rustls_server_connection(
+                        &mut connection,
+                        &parsed_client_hello.client_hello_frame,
+                    )?;
+                    connection
+                        .process_new_packets()
+                        .map_err(std::io::Error::other)?;
+                    let mut stream = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        CryptoTlsStream::handshake(
+                            server_stream,
+                            CryptoConnection::new_rustls_server(connection),
+                            TlsReadMode::Stream,
+                            parsed_client_hello.client_reader.unparsed_data(),
+                        ),
+                    )
+                    .await??;
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        tokio::io::AsyncWriteExt::shutdown(&mut stream),
+                    )
+                    .await??;
+                    return Ok(TcpServerSetupResult::AlreadyHandled);
+                }
                 let ParsedClientHello {
                     client_hello_frame,
                     client_reader,
                     ..
                 } = parsed_client_hello;
 
-                let mut server_conn = rustls::ServerConnection::new(server_config.clone())
-                    .map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("Failed to create server connection: {e}"),
-                        )
-                    })?;
+                let config = certificate_source.as_ref().map_or_else(
+                    || server_config.clone(),
+                    |source| source.snapshot(server_config),
+                );
+                let mut server_conn = rustls::ServerConnection::new(config).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("Failed to create server connection: {e}"),
+                    )
+                })?;
 
                 if let Some(size) = self.tls_buffer_size {
                     server_conn.set_buffer_limit(Some(size));
@@ -157,20 +199,18 @@ impl TcpServerHandler for TlsServerHandler {
                     )
                 })?;
 
-                let unparsed_data = client_reader.unparsed_data();
-                if !unparsed_data.is_empty() {
-                    feed_rustls_server_connection(&mut server_conn, unparsed_data)?;
-                    server_conn.process_new_packets().map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("Failed to process client handshake data: {e}"),
-                        )
-                    })?;
-                }
-
-                let mut connection = CryptoConnection::new_rustls_server(server_conn);
-                perform_crypto_handshake(&mut connection, &mut server_stream, 16384).await?;
-                let tls_stream = CryptoTlsStream::new(server_stream, connection);
+                let mode = if matches!(inner_protocol, InnerProtocol::VisionVless(_)) {
+                    TlsReadMode::PreserveRecords
+                } else {
+                    TlsReadMode::Stream
+                };
+                let tls_stream = CryptoTlsStream::handshake(
+                    server_stream,
+                    CryptoConnection::new_rustls_server(server_conn),
+                    mode,
+                    client_reader.unparsed_data(),
+                )
+                .await?;
 
                 let mut target_setup_result = match inner_protocol {
                     InnerProtocol::Normal(handler) => {

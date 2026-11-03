@@ -50,6 +50,33 @@ pub struct VmessIdentity {
     pub timestamp: u64,
 }
 
+/// A stable WireGuard peer generation and its accounting record.
+#[derive(Debug)]
+pub struct WireguardIdentity {
+    retired: tokio_util::sync::CancellationToken,
+    pub peer: crate::config::wireguard::WireguardPeer,
+    pub user: Arc<UserContext>,
+}
+
+impl WireguardIdentity {
+    pub fn new(peer: crate::config::wireguard::WireguardPeer, user: Arc<UserContext>) -> Arc<Self> {
+        Arc::new(Self {
+            peer,
+            user,
+            retired: Default::default(),
+        })
+    }
+
+    pub fn retire(&self) {
+        self.retired.cancel();
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn retired(&self) {
+        self.retired.cancelled().await;
+    }
+}
+
 /// Resolves a credential presented during a handshake to the user it belongs to.
 ///
 /// One registry belongs to one inbound. Implementations must be cheap to call and
@@ -105,6 +132,12 @@ pub struct VmessIdentity {
 /// it. Admitting at the earlier, copyable field would let a replay inflate a user's
 /// authentication count.
 pub trait UserRegistry: Send + Sync + std::fmt::Debug {
+    /// Reuse the same identity for unchanged credentials. Rotating the key or
+    /// allowed IPs invalidates the peer's existing transport sessions.
+    fn find_wireguard_peer(&self, _key: &[u8; 32]) -> Option<Arc<WireguardIdentity>> {
+        None
+    }
+
     /// Look up the 16-byte uuid that VLESS sends in cleartext at offset 1 of its
     /// request header, and that VMess seals into its auth id.
     ///

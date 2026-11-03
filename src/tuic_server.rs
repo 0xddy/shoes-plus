@@ -155,8 +155,13 @@ type UdpSessionMap = Arc<UdpSessionRegistry>;
 /// so hard inbound removal also interrupts DNS and outbound setup.
 type Meter = Option<Arc<ConnContext>>;
 
-fn try_admit_tcp_logical_flow(gate: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
-    gate.clone().try_acquire_owned().ok()
+fn try_admit_tcp_logical_flow(
+    gate: &Arc<Semaphore>,
+) -> Option<(OwnedSemaphorePermit, crate::resources::BudgetPermit)> {
+    Some((
+        gate.clone().try_acquire_owned().ok()?,
+        crate::resources::try_stream()?,
+    ))
 }
 
 async fn read_tcp_request_header_before_deadline<T, F>(
@@ -3148,7 +3153,7 @@ async fn run_datagram_loop(
 #[allow(clippy::too_many_arguments)]
 pub async fn start_tuic_server(
     bind_address: SocketAddr,
-    quic_server_config: Arc<quinn::crypto::rustls::QuicServerConfig>,
+    quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
     users: Arc<dyn UserRegistry>,
     metered: bool,
     // Retained for the lifetime of accepted connections, which load it once for
@@ -3192,12 +3197,22 @@ pub async fn start_tuic_server(
         //
         // SO_REUSEPORT only when there is a second endpoint to share the port with:
         // platforms without it panic rather than fail.
+        if crate::resources::configured().is_some() {
+            crate::resources::configure_quic(
+                &mut server_config,
+                MAX_ACTIVE_TCP_LOGICAL_FLOWS as u32 + ADVERTISED_BIDI_STREAM_HEADROOM,
+                4096,
+            );
+        }
         let socket2_socket = crate::socket_util::new_socket2_udp_socket_with_buffer_size(
             bind_address.is_ipv6(),
             None,
             Some(bind_address),
             num_endpoints > 1,
-            Some(crate::socket_util::QUIC_UDP_SOCKET_BUFFER_TARGET),
+            Some(crate::resources::configured().map_or(
+                crate::socket_util::QUIC_UDP_SOCKET_BUFFER_TARGET,
+                |limits| limits.quic_socket_buffer,
+            )),
         )?;
 
         quinn::Endpoint::new(
@@ -3218,6 +3233,8 @@ pub async fn start_tuic_server(
         let shutdown = shutdown.clone();
         let connection_cancel = connection_cancel.clone();
 
+        let limits = crate::resources::limits();
+        let quic_allowance = limits.quic_receive_window + limits.quic_send_window + (512 << 10);
         let join_handle = tokio::spawn(async move {
             loop {
                 let conn = tokio::select! {
@@ -3233,6 +3250,16 @@ pub async fn start_tuic_server(
                     continue;
                 };
                 let remote_ip = conn.remote_address().ip();
+                let Some(global_connection) = crate::resources::try_connection(Some(remote_ip))
+                else {
+                    conn.refuse();
+                    continue;
+                };
+                let Some(memory) = crate::resources::try_quic_memory(quic_allowance) else {
+                    conn.refuse();
+                    continue;
+                };
+
                 let Some(handshake_permit) = handshake_gate.enter(Some(remote_ip)) else {
                     debug!(
                         "refusing TUIC peer {remote_ip}: the listener is at its pending-handshake limit"
@@ -3248,6 +3275,7 @@ pub async fn start_tuic_server(
                 let cloned_users = users.clone();
                 let connection_cancel = connection_cancel.clone();
                 tokio::spawn(async move {
+                    let _global = (global_connection, memory);
                     if let Err(e) = process_connection(
                         selector,
                         cloned_users,

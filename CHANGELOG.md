@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.6+shoes-plus
+
+- Ported the [v0.3.6](https://github.com/cfal/shoes/releases/tag/v0.3.6) rustls-based REALITY handshake to the embedded engine and CLI, including split ClientHello handling and support for minimal EncryptedExtensions. Embedding workspaces can continue to use their existing rustls configuration.
+- Added native VLESS encryption, resumption, and VLESS-level Vision, plus optional ML-DSA-65 verification for REALITY.
+- Updated the vendored QUIC transport to Quinn 0.11.12 and quinn-proto 0.11.19, retaining shoes-plus ingress limits, receive reassembly and reverse ACK handling.
+- Fixed H2MUX writes under flow-control backpressure and bracketed IPv6 authorities in HTTP and NaiveProxy. HTTP proxy authentication no longer logs rejected credentials.
+- Added XHTTP client and server transports with VLESS registry authentication, per-session traffic accounting, and cancellation.
+- Added managed WireGuard peers with hot key rotation, per-user IP routing and traffic accounting. Outbound WireGuard can use a UDP-capable proxy chain.
+- Added HTTP/2 CONNECT, fake-IP DNS, the shared userspace IP stack, configurable TLS key exchange groups and process resource limits.
+- Integrated file-backed certificate rotation and ACME HTTP-01 and TLS-ALPN-01 for standalone TLS and QUIC listeners. A running listener uses the new identity on subsequent handshakes.
+- Building from source requires Rust 1.99.1 or newer.
+
 ## v0.2.7
 
 ### Improvements

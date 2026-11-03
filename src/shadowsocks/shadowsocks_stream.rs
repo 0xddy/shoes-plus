@@ -92,6 +92,270 @@ enum DecryptState {
 
 const METADATA_SIZE: usize = 2 + (2 * TAG_LEN);
 
+#[cfg(test)]
+mod tests {
+    use super::super::blake3_key::Blake3Key;
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn client_identity_headers_survive_backpressure_and_preserve_responses() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            for algorithm in [&aws_lc_rs::aead::AES_128_GCM, &aws_lc_rs::aead::AES_256_GCM] {
+                for count in [0, 1, 2] {
+                    for capacity in [7, 1024] {
+                        let len = algorithm.key_len();
+                        let user_key = vec![0x33; len].into_boxed_slice();
+                        let client_key: Arc<Box<dyn ShadowsocksKey>> = Arc::new(Box::new(
+                            Blake3Key::new(user_key.clone(), len).with_identity_keys(
+                                (0..count)
+                                    .map(|i| vec![i + 1; len].into_boxed_slice())
+                                    .collect(),
+                            ),
+                        ));
+                        let (client_io, mut peer_io) = tokio::io::duplex(capacity);
+                        let mut client = ShadowsocksStream::new(
+                            Box::new(client_io),
+                            ShadowsocksStreamType::AEAD2022Client,
+                            algorithm,
+                            len,
+                            client_key.clone(),
+                            None,
+                        );
+                        let payload = vec![0x5a; 80_000];
+                        let send = async {
+                            client.write_all(b"request").await.unwrap();
+                            client.write_all(&payload).await.unwrap();
+                            client.flush().await.unwrap();
+                            client.shutdown().await.unwrap();
+                            let mut response = Vec::new();
+                            client.read_to_end(&mut response).await.unwrap();
+                            assert_eq!(response, b"response");
+                        };
+                        let receive = async {
+                            let mut salt = vec![0; len];
+                            peer_io.read_exact(&mut salt).await.unwrap();
+                            let mut headers = vec![0; usize::from(count) * 16];
+                            peer_io.read_exact(&mut headers).await.unwrap();
+                            assert_eq!(headers, client_key.create_identity_headers(&salt).unwrap());
+                            let transport = crate::prepend_stream::PrependStream::new(
+                                peer_io,
+                                Some(salt.into_boxed_slice()),
+                            );
+                            let mut server = ShadowsocksStream::new(
+                                Box::new(transport),
+                                ShadowsocksStreamType::AEAD2022Server,
+                                algorithm,
+                                len,
+                                Arc::new(Box::new(Blake3Key::new(user_key, len))),
+                                None,
+                            );
+                            let mut request = Vec::new();
+                            server.read_to_end(&mut request).await.unwrap();
+                            assert_eq!(&request[..7], b"request");
+                            assert_eq!(&request[7..], payload);
+                            server.write_all(b"response").await.unwrap();
+                            server.flush().await.unwrap();
+                            server.shutdown().await.unwrap();
+                        };
+                        tokio::join!(send, receive);
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn client_identity_responses_require_user_key_and_matching_request_salt() {
+        for algorithm in [&aws_lc_rs::aead::AES_128_GCM, &aws_lc_rs::aead::AES_256_GCM] {
+            for (response_key, matching_salt) in
+                [(0x33, true), (0x11, true), (0x22, true), (0x33, false)]
+            {
+                let len = algorithm.key_len();
+                let (transport, _peer) = tokio::io::duplex(1);
+                let mut client = ShadowsocksStream::new(
+                    Box::new(transport),
+                    ShadowsocksStreamType::AEAD2022Client,
+                    algorithm,
+                    len,
+                    Arc::new(Box::new(
+                        Blake3Key::new(vec![0x33; len].into_boxed_slice(), len).with_identity_keys(
+                            vec![
+                                vec![0x11; len].into_boxed_slice(),
+                                vec![0x22; len].into_boxed_slice(),
+                            ],
+                        ),
+                    )),
+                    None,
+                );
+                let (transport, _peer) = tokio::io::duplex(1);
+                let mut server = ShadowsocksStream::new(
+                    Box::new(transport),
+                    ShadowsocksStreamType::AEAD2022Server,
+                    algorithm,
+                    len,
+                    Arc::new(Box::new(Blake3Key::new(
+                        vec![response_key; len].into_boxed_slice(),
+                        len,
+                    ))),
+                    None,
+                );
+                server.is_initial_read = false;
+                let mut request_salt = client.encrypt_iv.clone();
+                if !matching_salt {
+                    request_salt[0] ^= 1;
+                }
+                server.decrypt_iv = Some(request_salt);
+                server.process_write_header(b"response").unwrap();
+                let wire = &server.write_cache[..server.write_cache_end_offset];
+                client.unprocessed_buf[..wire.len()].copy_from_slice(wire);
+                client.unprocessed_end_offset = wire.len();
+
+                if response_key != 0x33 || !matching_salt {
+                    let error = client.process_read_header().unwrap_err();
+                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                    if !matching_salt {
+                        assert_eq!(
+                            error.to_string(),
+                            "server returned request salt does not match"
+                        );
+                    }
+                } else {
+                    client.process_read_header().unwrap();
+                    assert!(matches!(
+                        client.try_decrypt().unwrap(),
+                        DecryptState::Success
+                    ));
+                    assert_eq!(
+                        &client.processed_buf[..client.processed_end_offset],
+                        b"response"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn client_identity_initial_write_limits_leave_rejected_requests_unqueued() {
+        for algorithm in [&aws_lc_rs::aead::AES_128_GCM, &aws_lc_rs::aead::AES_256_GCM] {
+            for count in [0, 1, 2, 64] {
+                let len = algorithm.key_len();
+                let user_key = vec![0x33; len].into_boxed_slice();
+                let client_key = Blake3Key::new(user_key.clone(), len).with_identity_keys(
+                    (0..count)
+                        .map(|i| vec![i as u8; len].into_boxed_slice())
+                        .collect(),
+                );
+                let (transport, _peer) = tokio::io::duplex(1);
+                let mut client = ShadowsocksStream::new(
+                    Box::new(transport),
+                    ShadowsocksStreamType::AEAD2022Client,
+                    algorithm,
+                    len,
+                    Arc::new(Box::new(client_key)),
+                    None,
+                );
+                let max_initial = client.write_cache.len() - len - 11 - 2 * TAG_LEN;
+                let oversized = vec![0x5a; max_initial + 1];
+                assert_eq!(
+                    client.process_write_header(&oversized).unwrap_err().kind(),
+                    std::io::ErrorKind::InvalidInput
+                );
+                assert_eq!(
+                    client.write_cache_end_offset, 0,
+                    "{len}-byte key, {count} identities"
+                );
+                assert_eq!(client.write_cache_start_offset, 0);
+
+                let payload = &oversized[..max_initial];
+                assert_eq!(client.process_write_header(payload).unwrap(), payload.len());
+                assert_eq!(client.write_cache_end_offset, client.write_cache.len());
+                let (transport, _peer) = tokio::io::duplex(1);
+                let mut server = ShadowsocksStream::new(
+                    Box::new(transport),
+                    ShadowsocksStreamType::AEAD2022Server,
+                    algorithm,
+                    len,
+                    Arc::new(Box::new(Blake3Key::new(user_key, len))),
+                    None,
+                );
+                server.unprocessed_buf[..len].copy_from_slice(&client.write_cache[..len]);
+                let chunks = &client.write_cache[len + count * 16..client.write_cache_end_offset];
+                server.unprocessed_buf[len..len + chunks.len()].copy_from_slice(chunks);
+                server.unprocessed_end_offset = len + chunks.len();
+                server.process_read_header().unwrap();
+                assert!(matches!(
+                    server.try_decrypt().unwrap(),
+                    DecryptState::Success
+                ));
+                assert_eq!(
+                    &server.processed_buf[..server.processed_end_offset],
+                    payload
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timestamp_window_is_symmetric_and_inclusive() {
+        for timestamp in [970, 1000, 1030] {
+            assert!(validate_timestamp(timestamp, 1000).is_ok());
+        }
+        for timestamp in [969, 1031, u64::MAX] {
+            assert!(validate_timestamp(timestamp, 1000).is_err());
+        }
+        assert!(validate_timestamp(0, 0).is_ok());
+    }
+
+    #[tokio::test]
+    async fn full_output_buffer_preserves_the_decrypted_length_and_nonce() {
+        let algorithm = &aws_lc_rs::aead::AES_128_GCM;
+        let (transport, _) = tokio::io::duplex(1);
+        let mut stream = ShadowsocksStream::new(
+            Box::new(transport),
+            ShadowsocksStreamType::Aead,
+            algorithm,
+            16,
+            Arc::new(Box::new(super::super::default_key::DefaultKey::new(
+                "test", 16,
+            ))),
+            None,
+        );
+        let mut seal = SealingKey::new(
+            UnboundKey::new(algorithm, &[7; 16]).unwrap(),
+            IncreasingSequence::new(),
+        );
+        stream.opening_key = Some(OpeningKey::new(
+            UnboundKey::new(algorithm, &[7; 16]).unwrap(),
+            IncreasingSequence::new(),
+        ));
+        let mut packet = Vec::new();
+        for plaintext in [&[0, 3][..], b"abc"] {
+            let mut chunk = plaintext.to_vec();
+            seal.seal_in_place_append_tag(Aad::empty(), &mut chunk)
+                .unwrap();
+            packet.extend(chunk);
+        }
+        stream.unprocessed_buf[..packet.len()].copy_from_slice(&packet);
+        stream.unprocessed_end_offset = packet.len();
+        stream.processed_end_offset = stream.processed_buf.len();
+        assert!(matches!(
+            stream.try_decrypt().unwrap(),
+            DecryptState::BufferFull
+        ));
+        assert_eq!(stream.unprocessed_pending_len, Some(3));
+        stream.processed_end_offset = 0;
+        assert!(matches!(
+            stream.try_decrypt().unwrap(),
+            DecryptState::Success
+        ));
+        assert_eq!(&stream.processed_buf[..3], b"abc");
+        assert_eq!(stream.unprocessed_pending_len, None);
+    }
+}
+
 impl ShadowsocksStream {
     pub fn new(
         stream: Box<dyn AsyncStream>,
@@ -264,6 +528,8 @@ impl ShadowsocksStream {
                 }
 
                 if self.processed_end_offset + data_len_no_tag > self.processed_buf.len() {
+                    // The length nonce has already advanced; retry the payload, not its header.
+                    self.unprocessed_pending_len = Some(data_len_no_tag);
                     return Ok(DecryptState::BufferFull);
                 }
 
@@ -294,6 +560,16 @@ impl ShadowsocksStream {
                 &self.unprocessed_buf
                     [self.unprocessed_start_offset..self.unprocessed_start_offset + pending_len],
             );
+
+        if matches!(self.stream_type, ShadowsocksStreamType::Aead)
+            && let Some(salt) = self.decrypt_iv.take()
+            && let Some(checker) = &self.salt_checker
+            && !checker.lock().insert_and_check(&salt)
+        {
+            return Err(std::io::Error::other(
+                "salt replay or replay cache capacity exhausted",
+            ));
+        }
 
         self.processed_end_offset += pending_len;
         self.unprocessed_start_offset += pending_len_with_tag;
@@ -442,11 +718,8 @@ impl ShadowsocksStream {
     fn process_read_header(&mut self) -> std::io::Result<()> {
         match self.stream_type {
             ShadowsocksStreamType::Aead => {
-                if let Some(salt_checker) = &self.salt_checker {
-                    let decrypt_iv = &self.unprocessed_buf[0..self.salt_len];
-                    if !salt_checker.lock().insert_and_check(decrypt_iv) {
-                        return Err(std::io::Error::other("got duplicate salt"));
-                    }
+                if self.salt_checker.is_some() {
+                    self.decrypt_iv = Some(self.unprocessed_buf[..self.salt_len].into());
                 }
                 self.process_opening_key()?;
                 self.unprocessed_start_offset += self.salt_len;
@@ -484,21 +757,7 @@ impl ShadowsocksStream {
                 let timestamp_bytes = &self.unprocessed_buf[self.salt_len + 1..self.salt_len + 9];
                 let timestamp_secs = u64::from_be_bytes(timestamp_bytes.try_into().unwrap());
                 let current_time_secs = current_time_secs();
-                if current_time_secs >= timestamp_secs {
-                    if current_time_secs - timestamp_secs > 30 {
-                        return Err(std::io::Error::other(
-                            "timestamp is greater than 30 seconds",
-                        ));
-                    }
-                } else {
-                    // Make sure times aren't too far in the future.
-                    if timestamp_secs - current_time_secs > 2 {
-                        return Err(std::io::Error::other(format!(
-                            "timestamp is {} seconds in the future",
-                            timestamp_secs - current_time_secs
-                        )));
-                    }
-                }
+                validate_timestamp(timestamp_secs, current_time_secs)?;
 
                 let decrypt_iv = &self.unprocessed_buf[0..self.salt_len];
                 if let Some(salt_checker) = &self.salt_checker
@@ -551,21 +810,7 @@ impl ShadowsocksStream {
                 let timestamp_bytes = &self.unprocessed_buf[self.salt_len + 1..self.salt_len + 9];
                 let timestamp_secs = u64::from_be_bytes(timestamp_bytes.try_into().unwrap());
                 let current_time_secs = current_time_secs();
-                if current_time_secs >= timestamp_secs {
-                    if current_time_secs - timestamp_secs > 30 {
-                        return Err(std::io::Error::other(
-                            "timestamp is greater than 30 seconds",
-                        ));
-                    }
-                } else {
-                    // Make sure times aren't too far in the future.
-                    if timestamp_secs - current_time_secs > 2 {
-                        return Err(std::io::Error::other(format!(
-                            "timestamp is {} seconds in the future",
-                            timestamp_secs - current_time_secs
-                        )));
-                    }
-                }
+                validate_timestamp(timestamp_secs, current_time_secs)?;
 
                 if let Some(salt_checker) = &self.salt_checker {
                     let decrypt_iv = &self.unprocessed_buf[0..self.salt_len];
@@ -658,6 +903,37 @@ impl ShadowsocksStream {
                 Ok(handled_len)
             }
             ShadowsocksStreamType::AEAD2022Client => {
+                let mut request_header = [0; 1 + 8 + 2];
+                let buf_len = buf.len();
+                let base_cache_len = self.stream_type.max_payload_len() + METADATA_SIZE;
+                // The complete address/padding header must fit before any handshake bytes are queued.
+                if buf_len
+                    > base_cache_len - self.salt_len - (request_header.len() + TAG_LEN) - TAG_LEN
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Shadowsocks initial request is too large",
+                    ));
+                }
+                if self.identity_headers.is_empty() {
+                    self.identity_headers = self
+                        .key
+                        .create_identity_headers(&self.encrypt_iv)?
+                        .into_boxed_slice();
+                }
+                let cache_len = base_cache_len
+                    .checked_add(self.identity_headers.len())
+                    .ok_or_else(|| {
+                        std::io::Error::other("Shadowsocks identity headers are too large")
+                    })?;
+                if cache_len != self.write_cache.len() {
+                    let mut cache = std::mem::take(&mut self.write_cache).into_vec();
+                    cache
+                        .try_reserve_exact(cache_len - cache.len())
+                        .map_err(std::io::Error::other)?;
+                    cache.resize(cache_len, 0);
+                    self.write_cache = cache.into_boxed_slice();
+                }
                 self.write_cache[0..self.salt_len].copy_from_slice(&self.encrypt_iv);
                 self.write_cache_end_offset = self.salt_len;
 
@@ -668,25 +944,11 @@ impl ShadowsocksStream {
                     .copy_from_slice(&self.identity_headers);
                 self.write_cache_end_offset = headers_end;
 
-                let mut request_header = allocate_vec(1 + 8 + 2);
-
                 // HeaderTypeClientStream = 0
                 request_header[0] = 0;
                 request_header[1..9].copy_from_slice(&current_time_secs().to_be_bytes());
 
-                // This is a bit hacky. We expect/know that the first packet will be the "variable-length header"
-                // with the address and padding, and we need to send it all off in a single packet.
-                let buf_len = buf.len();
-                assert!(
-                    buf_len
-                        <= self.write_cache.len()
-                            - self.write_cache_end_offset
-                            - (request_header.len() + TAG_LEN)
-                            - TAG_LEN
-                );
-
-                request_header[9] = (buf_len >> 8) as u8;
-                request_header[10] = (buf_len & 0xff) as u8;
+                request_header[9..11].copy_from_slice(&(buf_len as u16).to_be_bytes());
 
                 self.encrypt_single(&request_header, false)
                     .map_err(|_| std::io::Error::other("failed to encrypt response header"))?;
@@ -960,10 +1222,200 @@ impl AsyncShutdownMessage for ShadowsocksStream {
     }
 }
 
-impl AsyncStream for ShadowsocksStream {}
+impl AsyncStream for ShadowsocksStream {
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.stream.peer_addr()
+    }
+    fn preferred_write_size(&self) -> Option<std::num::NonZeroUsize> {
+        match self.stream_type {
+            ShadowsocksStreamType::Aead => {
+                std::num::NonZeroUsize::new(self.stream_type.max_payload_len())
+            }
+            ShadowsocksStreamType::AEAD2022Server | ShadowsocksStreamType::AEAD2022Client => None,
+        }
+    }
+}
 impl AsyncMessageStream for ShadowsocksStream {}
 
 #[inline]
 fn current_time_secs() -> u64 {
     SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs()
+}
+
+fn validate_timestamp(timestamp: u64, now: u64) -> std::io::Result<()> {
+    if timestamp.abs_diff(now) > 30 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "timestamp outside the 30-second window",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::*;
+    use crate::copy_bidirectional::tests::{copy_response_with_flush_pressure, quota_test_payload};
+    use crate::prepend_stream::PrependStream;
+    use aws_lc_rs::aead::{AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn check_response_flushes(payload: &[u8]) {
+        for (algorithm, aead2022) in [
+            (&AES_128_GCM, false),
+            (&AES_256_GCM, false),
+            (&CHACHA20_POLY1305, false),
+            (&AES_128_GCM, true),
+            (&AES_256_GCM, true),
+        ] {
+            let salt_len = algorithm.key_len();
+            let key: Arc<Box<dyn ShadowsocksKey>> = Arc::new(if aead2022 {
+                Box::new(super::super::blake3_key::Blake3Key::new(
+                    vec![42; salt_len].into_boxed_slice(),
+                    salt_len,
+                ))
+            } else {
+                Box::new(super::super::DefaultKey::new("secret", salt_len))
+            });
+            let (transport, mut peer) = tokio::io::duplex(4096);
+            let mut client = ShadowsocksStream::new(
+                Box::new(transport),
+                if aead2022 {
+                    ShadowsocksStreamType::AEAD2022Client
+                } else {
+                    ShadowsocksStreamType::Aead
+                },
+                algorithm,
+                salt_len,
+                key.clone(),
+                None,
+            );
+            let request = b"\x01\x7f\x00\x00\x01\x00\x50\x00\x00";
+            client.write_all(request).await.unwrap();
+            client.flush().await.unwrap();
+            let metadata_len = if aead2022 {
+                11 + 2 * TAG_LEN
+            } else {
+                METADATA_SIZE
+            };
+            let mut request_wire = vec![0; salt_len + metadata_len + request.len()];
+            peer.read_exact(&mut request_wire).await.unwrap();
+
+            let capture = copy_response_with_flush_pressure(
+                |stream| async move {
+                    let mut server = ShadowsocksStream::new(
+                        Box::new(PrependStream::new(
+                            stream,
+                            Some(request_wire.into_boxed_slice()),
+                        )),
+                        if aead2022 {
+                            ShadowsocksStreamType::AEAD2022Server
+                        } else {
+                            ShadowsocksStreamType::Aead
+                        },
+                        algorithm,
+                        salt_len,
+                        key,
+                        None,
+                    );
+                    let mut received_request = [0; 9];
+                    server.read_exact(&mut received_request).await.unwrap();
+                    assert_eq!(&received_request, request);
+                    server
+                },
+                payload,
+            )
+            .await;
+
+            if payload.is_empty() {
+                assert!(capture.data.is_empty());
+                assert!(capture.first_write_offer.is_empty());
+            } else {
+                let overhead = if aead2022 {
+                    salt_len + 11 + salt_len + 2 * TAG_LEN
+                } else {
+                    salt_len + METADATA_SIZE
+                };
+                assert!(capture.first_write_offer.len() > overhead);
+                if payload.len() < 1024 {
+                    assert_eq!(capture.first_write_offer.len(), overhead + payload.len());
+                }
+            }
+
+            let (transport, _) = tokio::io::duplex(1);
+            client.stream = Box::new(PrependStream::new(
+                transport,
+                Some(capture.data.into_boxed_slice()),
+            ));
+            let mut decoded = Vec::new();
+            client.read_to_end(&mut decoded).await.unwrap();
+            assert_eq!(decoded, payload);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_salt_waits_for_content_across_copier_flushes() {
+        check_response_flushes(b"first response").await;
+    }
+
+    #[tokio::test]
+    async fn response_survives_copier_quota_flushes_and_eof() {
+        let payload = quota_test_payload();
+        check_response_flushes(&payload).await;
+    }
+
+    #[tokio::test]
+    async fn empty_response_never_emits_a_salt() {
+        check_response_flushes(b"").await;
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingChecker(Arc<AtomicUsize>);
+    impl SaltChecker for CountingChecker {
+        fn insert_and_check(&mut self, _: &[u8]) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_salt_is_admitted_only_after_payload_authentication() {
+        let key: Arc<Box<dyn ShadowsocksKey>> = Arc::new(Box::new(
+            super::super::default_key::DefaultKey::new("secret", 32),
+        ));
+        let make_stream = |checker| {
+            let (stream, _peer) = tokio::io::duplex(4096);
+            ShadowsocksStream::new(
+                Box::new(stream),
+                ShadowsocksStreamType::Aead,
+                &aws_lc_rs::aead::AES_256_GCM,
+                32,
+                key.clone(),
+                checker,
+            )
+        };
+        let mut writer = make_stream(None);
+        writer.process_write_header(b"hello").unwrap();
+        let wire = writer.write_cache[..writer.write_cache_end_offset].to_vec();
+        for corrupt in [true, false] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut reader =
+                make_stream(Some(Arc::new(Mutex::new(CountingChecker(calls.clone())))));
+            reader.unprocessed_buf[..wire.len()].copy_from_slice(&wire);
+            reader.unprocessed_end_offset = wire.len();
+            if corrupt {
+                reader.unprocessed_buf[wire.len() - 1] ^= 1;
+            }
+            reader.process_read_header().unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert_eq!(reader.try_decrypt().is_ok(), !corrupt);
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(!corrupt));
+        }
+    }
 }

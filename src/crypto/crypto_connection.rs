@@ -5,10 +5,7 @@
 
 use std::io::{self, Read, Write};
 
-use crate::reality::{
-    RealityClientConnection, RealityServerConnection, feed_reality_client_connection,
-    feed_reality_server_connection,
-};
+use super::TlsConnection;
 
 use crate::rustls_connection_util::{feed_rustls_client_connection, feed_rustls_server_connection};
 
@@ -44,10 +41,13 @@ pub enum CryptoConnection {
     RustlsServer(rustls::ServerConnection),
     /// rustls client-side connection
     RustlsClient(rustls::ClientConnection),
-    /// REALITY server-side connection
-    RealityServer(RealityServerConnection),
-    /// REALITY client-side connection
-    RealityClient(RealityClientConnection),
+    Reality(Box<TlsConnection>),
+}
+
+impl From<TlsConnection> for CryptoConnection {
+    fn from(connection: TlsConnection) -> Self {
+        Self::Reality(Box::new(connection))
+    }
 }
 
 impl CryptoConnection {
@@ -61,44 +61,28 @@ impl CryptoConnection {
         CryptoConnection::RustlsClient(conn)
     }
 
-    /// Create a new REALITY server connection
-    pub fn new_reality_server(conn: RealityServerConnection) -> Self {
-        CryptoConnection::RealityServer(conn)
-    }
-
-    /// Create a new REALITY client connection
-    pub fn new_reality_client(conn: RealityClientConnection) -> Self {
-        CryptoConnection::RealityClient(conn)
-    }
-
     /// Check if this is a server-side connection
     pub fn is_server(&self) -> bool {
-        matches!(
-            self,
-            CryptoConnection::RustlsServer(_) | CryptoConnection::RealityServer(_)
-        )
+        match self {
+            Self::RustlsServer(_) => true,
+            Self::RustlsClient(_) => false,
+            Self::Reality(conn) => conn.is_server(),
+        }
     }
 
-    /// Check if this is a client-side connection
     pub fn is_client(&self) -> bool {
-        matches!(
-            self,
-            CryptoConnection::RustlsClient(_) | CryptoConnection::RealityClient(_)
-        )
+        !self.is_server()
     }
 
     /// Get the negotiated ALPN protocol, if any
     ///
     /// Returns the ALPN protocol that was negotiated during the handshake.
-    /// For REALITY connections, this always returns None since REALITY
-    /// does not perform real TLS negotiation.
+    /// REALITY keeps the camouflage ALPN private to the outer handshake.
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         match self {
             CryptoConnection::RustlsServer(conn) => conn.alpn_protocol(),
             CryptoConnection::RustlsClient(conn) => conn.alpn_protocol(),
-            // REALITY doesn't have real TLS ALPN negotiation
-            CryptoConnection::RealityServer(_) => None,
-            CryptoConnection::RealityClient(_) => None,
+            CryptoConnection::Reality(conn) => conn.alpn_protocol(),
         }
     }
 
@@ -107,10 +91,7 @@ impl CryptoConnection {
     /// REALITY connections have already authenticated the client during
     /// the handshake, so they can be trusted for protocol handling.
     pub fn is_reality(&self) -> bool {
-        matches!(
-            self,
-            CryptoConnection::RealityServer(_) | CryptoConnection::RealityClient(_)
-        )
+        matches!(self, CryptoConnection::Reality(conn) if conn.is_reality())
     }
 
     /// Read TLS messages from `rd` into internal buffers
@@ -121,8 +102,7 @@ impl CryptoConnection {
         match self {
             CryptoConnection::RustlsServer(conn) => conn.read_tls(rd),
             CryptoConnection::RustlsClient(conn) => conn.read_tls(rd),
-            CryptoConnection::RealityServer(conn) => conn.read_tls(rd),
-            CryptoConnection::RealityClient(conn) => conn.read_tls(rd),
+            CryptoConnection::Reality(conn) => conn.read_tls(rd),
         }
     }
 
@@ -152,26 +132,7 @@ impl CryptoConnection {
 
                 Ok(CryptoIoState::new(io_state.plaintext_bytes_to_read()))
             }
-            CryptoConnection::RealityServer(conn) => {
-                let io_state = conn.process_new_packets().map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("reality server error processing new packets: {:?}", e),
-                    )
-                })?;
-
-                Ok(CryptoIoState::new(io_state.plaintext_bytes_to_read()))
-            }
-            CryptoConnection::RealityClient(conn) => {
-                let io_state = conn.process_new_packets().map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("reality client error processing new packets: {:?}", e),
-                    )
-                })?;
-
-                Ok(CryptoIoState::new(io_state.plaintext_bytes_to_read()))
-            }
+            CryptoConnection::Reality(conn) => conn.process_new_packets().map(CryptoIoState::new),
         }
     }
 
@@ -183,8 +144,7 @@ impl CryptoConnection {
         match self {
             CryptoConnection::RustlsServer(conn) => CryptoReader::Rustls(conn.reader()),
             CryptoConnection::RustlsClient(conn) => CryptoReader::Rustls(conn.reader()),
-            CryptoConnection::RealityServer(conn) => CryptoReader::Reality(conn.reader()),
-            CryptoConnection::RealityClient(conn) => CryptoReader::Reality(conn.reader()),
+            CryptoConnection::Reality(conn) => CryptoReader::Reality(conn.reader()),
         }
     }
 
@@ -196,8 +156,7 @@ impl CryptoConnection {
         match self {
             CryptoConnection::RustlsServer(conn) => CryptoWriter::Rustls(conn.writer()),
             CryptoConnection::RustlsClient(conn) => CryptoWriter::Rustls(conn.writer()),
-            CryptoConnection::RealityServer(conn) => CryptoWriter::Reality(conn.writer()),
-            CryptoConnection::RealityClient(conn) => CryptoWriter::Reality(conn.writer()),
+            CryptoConnection::Reality(conn) => CryptoWriter::Reality(conn.writer()),
         }
     }
 
@@ -209,8 +168,7 @@ impl CryptoConnection {
         match self {
             CryptoConnection::RustlsServer(conn) => conn.write_tls(wr),
             CryptoConnection::RustlsClient(conn) => conn.write_tls(wr),
-            CryptoConnection::RealityServer(conn) => conn.write_tls(wr),
-            CryptoConnection::RealityClient(conn) => conn.write_tls(wr),
+            CryptoConnection::Reality(conn) => conn.write_tls(wr),
         }
     }
 
@@ -221,8 +179,7 @@ impl CryptoConnection {
         match self {
             CryptoConnection::RustlsServer(conn) => conn.wants_write(),
             CryptoConnection::RustlsClient(conn) => conn.wants_write(),
-            CryptoConnection::RealityServer(conn) => conn.wants_write(),
-            CryptoConnection::RealityClient(conn) => conn.wants_write(),
+            CryptoConnection::Reality(conn) => conn.wants_write(),
         }
     }
 
@@ -233,8 +190,7 @@ impl CryptoConnection {
         match self {
             CryptoConnection::RustlsServer(conn) => conn.wants_read(),
             CryptoConnection::RustlsClient(conn) => conn.wants_read(),
-            CryptoConnection::RealityServer(conn) => conn.wants_read(),
-            CryptoConnection::RealityClient(conn) => conn.wants_read(),
+            CryptoConnection::Reality(conn) => conn.wants_read(),
         }
     }
 
@@ -246,8 +202,7 @@ impl CryptoConnection {
         match self {
             CryptoConnection::RustlsServer(conn) => conn.is_handshaking(),
             CryptoConnection::RustlsClient(conn) => conn.is_handshaking(),
-            CryptoConnection::RealityServer(conn) => conn.is_handshaking(),
-            CryptoConnection::RealityClient(conn) => conn.is_handshaking(),
+            CryptoConnection::Reality(conn) => conn.is_handshaking(),
         }
     }
 
@@ -259,8 +214,7 @@ impl CryptoConnection {
         match self {
             CryptoConnection::RustlsServer(conn) => conn.send_close_notify(),
             CryptoConnection::RustlsClient(conn) => conn.send_close_notify(),
-            CryptoConnection::RealityServer(conn) => conn.send_close_notify(),
-            CryptoConnection::RealityClient(conn) => conn.send_close_notify(),
+            CryptoConnection::Reality(conn) => conn.send_close_notify(),
         }
     }
 }
@@ -273,8 +227,7 @@ pub fn feed_crypto_connection(
     match connection {
         CryptoConnection::RustlsServer(conn) => feed_rustls_server_connection(conn, data),
         CryptoConnection::RustlsClient(conn) => feed_rustls_client_connection(conn, data),
-        CryptoConnection::RealityServer(conn) => feed_reality_server_connection(conn, data),
-        CryptoConnection::RealityClient(conn) => feed_reality_client_connection(conn, data),
+        CryptoConnection::Reality(conn) => conn.feed(data),
     }
 }
 
@@ -284,53 +237,10 @@ mod tests {
 
     #[test]
     fn test_connection_type_queries() {
-        use crate::address::{Address, NetLocation};
-        use crate::reality::{
-            RealityClientConfig, RealityClientConnection, RealityServerConfig,
-            RealityServerConnection,
-        };
-
-        // Test with REALITY server connection
-        let server_config = RealityServerConfig {
-            private_key: [0u8; 32],
-            short_ids: vec![[0u8; 8]],
-            dest: NetLocation::new(Address::UNSPECIFIED, 443),
-            max_time_diff: None,
-            min_client_version: None,
-            max_client_version: None,
-            cipher_suites: Vec::new(),
-        };
-        let reality_server = RealityServerConnection::new(server_config).unwrap();
-        let server_conn = CryptoConnection::new_reality_server(reality_server);
-
-        assert!(server_conn.is_server());
-        assert!(!server_conn.is_client());
-        assert!(matches!(server_conn, CryptoConnection::RealityServer(_)));
-        assert!(!matches!(
-            server_conn,
-            CryptoConnection::RustlsServer(_) | CryptoConnection::RustlsClient(_)
-        ));
-
-        // Test with REALITY client connection
-        // Using a valid X25519 test public key (derived from private key [1u8; 32])
-        let client_config = RealityClientConfig {
-            public_key: [
-                0x25, 0x31, 0x51, 0x68, 0x12, 0x8f, 0xf3, 0x7b, 0x46, 0x5e, 0x0c, 0x0c, 0xd8, 0x28,
-                0x3d, 0xd5, 0x35, 0x86, 0x8d, 0x8d, 0x3e, 0x8c, 0x1c, 0x85, 0x1e, 0x0e, 0x86, 0x28,
-                0xcf, 0x48, 0x0e, 0x66,
-            ],
-            short_id: [0u8; 8],
-            server_name: "test.example.com".to_string(),
-            cipher_suites: Vec::new(),
-        };
-        let reality_client = RealityClientConnection::new(client_config).unwrap();
-        let client_conn = CryptoConnection::new_reality_client(reality_client);
-        assert!(!client_conn.is_server());
-        assert!(client_conn.is_client());
-        assert!(matches!(client_conn, CryptoConnection::RealityClient(_)));
-        assert!(!matches!(
-            client_conn,
-            CryptoConnection::RustlsServer(_) | CryptoConnection::RustlsClient(_)
-        ));
+        let (client, server) = crate::reality::established_pair();
+        let server = CryptoConnection::from(server);
+        assert!(server.is_reality() && server.is_server() && !server.is_client());
+        let client = CryptoConnection::from(client);
+        assert!(client.is_reality() && client.is_client() && !client.is_server());
     }
 }

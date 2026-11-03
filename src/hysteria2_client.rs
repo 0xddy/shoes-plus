@@ -42,7 +42,6 @@ use crate::hysteria2::brutal::{self, BrutalConfig, mbps_to_bytes_per_second};
 use crate::hysteria2_obfs::{ObfuscatedUdpSocket, Salamander};
 use crate::quic_stream::QuicStream;
 use crate::resolver::{Resolver, resolve_addresses_via};
-use crate::rustls_config_util::create_client_config;
 use crate::socket_util::{
     OutboundSocketOptions, QUIC_UDP_SOCKET_BUFFER_TARGET, new_outbound_udp_socket_with_buffer_size,
 };
@@ -343,7 +342,7 @@ impl Hysteria2ConnectionManager {
             .clone()
             .zip(self.options.tls.cert.clone())
             .map(|(key, cert)| (key.into_bytes(), cert.into_bytes()));
-        let rustls_config = create_client_config(
+        let rustls_config = crate::rustls_config_util::try_client_config_with_groups(
             self.options.tls.verify,
             self.options.tls.server_fingerprints.clone().into_vec(),
             alpn_protocols,
@@ -351,7 +350,9 @@ impl Hysteria2ConnectionManager {
             key_and_cert,
             false,
             self.options.tls.use_native_roots,
-        );
+            &self.options.tls.key_exchange_groups,
+        )
+        .expect("validated TLS client config");
 
         let tls13_suite = match rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256 {
             rustls::SupportedCipherSuite::Tls13(suite) => suite,
@@ -1721,6 +1722,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(25)).await;
 
         let tls = ClientQuicConfig {
+            key_exchange_groups: Default::default(),
             verify: false,
             sni_hostname: NoneOrOne::One("localhost".to_string()),
             ..ClientQuicConfig::default()

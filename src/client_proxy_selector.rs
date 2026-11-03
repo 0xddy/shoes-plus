@@ -463,6 +463,17 @@ impl ClientProxySelector {
         resolver: &Arc<dyn Resolver>,
         context: &RouteContext,
     ) -> std::io::Result<ConnectDecision<'a>> {
+        let location = if let Some(fake) = resolver.fake_dns_context() {
+            if location.location().port() == 53 {
+                return Ok(ConnectDecision::Allow {
+                    chain_group: crate::dns::fake_ip::dns_chain(),
+                    remote_location: location,
+                });
+            }
+            fake.prepare(location)?
+        } else {
+            location
+        };
         // Derive resolved_ip from any pre-resolved address
         let resolved_ip = location.resolved_addr().map(|addr| ip_to_u128(addr.ip()));
 
@@ -529,6 +540,19 @@ impl ClientProxySelector {
         resolver: &Arc<dyn Resolver>,
         context: &RouteContext,
     ) -> std::io::Result<ConnectDecision<'a>> {
+        let (location, resolved_ip) = if let Some(fake) = resolver.fake_dns_context() {
+            if location.location().port() == 53 {
+                return Ok(ConnectDecision::Allow {
+                    chain_group: crate::dns::fake_ip::dns_chain(),
+                    remote_location: location,
+                });
+            }
+            let location = fake.prepare(location)?;
+            let ip = location.resolved_addr().map(|a| ip_to_u128(a.ip()));
+            (location, ip)
+        } else {
+            (location, resolved_ip)
+        };
         let mut location = location;
         match match_rule(
             &self.rules,
@@ -597,8 +621,14 @@ fn ipv6_to_u128(ip: Ipv6Addr) -> u128 {
 }
 
 #[inline]
-fn matches_domain(base_domain: &str, hostname: &str) -> bool {
-    if hostname.ends_with(base_domain) {
+pub(crate) fn matches_domain(base_domain: &str, hostname: &str) -> bool {
+    let base_domain = base_domain.strip_suffix('.').unwrap_or(base_domain);
+    let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
+    if hostname.len() >= base_domain.len()
+        && hostname
+            .get(hostname.len() - base_domain.len()..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(base_domain))
+    {
         let hostname_len = hostname.len();
         let base_domain_len = base_domain.len();
         if hostname_len == base_domain_len {

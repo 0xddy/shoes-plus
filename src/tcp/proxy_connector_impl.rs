@@ -26,6 +26,7 @@ use crate::tcp::tcp_handler::{TcpClientHandler, TcpClientSetupResult};
 /// create socket connections. Socket creation is handled by SocketConnector.
 #[derive(Debug)]
 pub struct ProxyConnectorImpl {
+    xhttp: Option<Arc<crate::xhttp::client::Client>>,
     location: NetLocation,
     dns_resolver: Option<String>,
     requires_literal_udp_target: bool,
@@ -44,15 +45,22 @@ impl ProxyConnectorImpl {
         let default_sni_hostname = config.address.address().hostname().map(ToString::to_string);
 
         let requires_literal_udp_target = config.protocol.requires_literal_udp_target();
+        let (xhttp, client_handler) =
+            match crate::xhttp::connector::build(&config, resolver.clone())
+                .expect("validated XHTTP transport")
+            {
+                Some((client, handler)) => (Some(client), handler),
+                None => (
+                    None,
+                    create_tcp_client_handler(config.protocol, default_sni_hostname, resolver),
+                ),
+            };
         Some(Self {
+            xhttp,
             location: config.address,
             dns_resolver: config.dns_resolver,
             requires_literal_udp_target,
-            client_handler: create_tcp_client_handler(
-                config.protocol,
-                default_sni_hostname,
-                resolver,
-            ),
+            client_handler,
         })
     }
 
@@ -60,6 +68,7 @@ impl ProxyConnectorImpl {
     #[cfg(test)]
     pub fn new(location: NetLocation, handler: Box<dyn TcpClientHandler>) -> Self {
         Self {
+            xhttp: None,
             location,
             dns_resolver: None,
             requires_literal_udp_target: false,
@@ -70,6 +79,25 @@ impl ProxyConnectorImpl {
 
 #[async_trait]
 impl ProxyConnector for ProxyConnectorImpl {
+    async fn prepare_target(
+        &self,
+        target: ResolvedLocation,
+        resolver: &Arc<dyn Resolver>,
+    ) -> std::io::Result<ResolvedLocation> {
+        self.client_handler.prepare_target(target, resolver).await
+    }
+    async fn try_reuse_tcp_stream(
+        &self,
+        target: &ResolvedLocation,
+    ) -> std::io::Result<Option<TcpClientSetupResult>> {
+        if self.xhttp.is_some() {
+            return Ok(None);
+        }
+        self.client_handler.try_reuse_tcp_stream(target).await
+    }
+    fn xhttp_client(&self) -> Option<&Arc<crate::xhttp::client::Client>> {
+        self.xhttp.as_ref()
+    }
     fn proxy_location(&self) -> &NetLocation {
         &self.location
     }

@@ -388,7 +388,7 @@ impl QuicNativeSettings {
 /// reload rebuilds handlers and nothing else, so every one of these silently kept its
 /// original value while the call reported success -- which is the worst possible
 /// answer for a certificate rotation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct FixedListener {
     /// Read once by the accept loop and passed to each accepted socket.
     no_delay: bool,
@@ -401,8 +401,10 @@ struct FixedListener {
 }
 
 /// The endpoint's own settings, which live below the handler and outlive a swap.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct FixedQuic {
+    source: Option<Arc<crate::certificates::Source>>,
+    key_exchange_groups: crate::config::TlsKeyExchangeGroups,
     cert: String,
     key: String,
     alpn_protocols: Vec<String>,
@@ -423,6 +425,8 @@ impl FixedListener {
                 .map(|tcp| tcp.no_delay)
                 .unwrap_or_else(|| TcpConfig::default().no_delay),
             quic: config.quic_settings.as_ref().map(|quic| FixedQuic {
+                source: quic.certificate_binding.clone(),
+                key_exchange_groups: quic.key_exchange_groups.clone(),
                 cert: quic.cert.clone(),
                 key: quic.key.clone(),
                 alpn_protocols: quic.alpn_protocols.iter().cloned().collect(),
@@ -445,12 +449,23 @@ impl FixedListener {
         if self.no_delay != other.no_delay {
             return Some("tcp_settings.no_delay");
         }
+        if let (Some(a), Some(b)) = (&self.quic, &other.quic)
+            && a.key_exchange_groups != b.key_exchange_groups
+        {
+            return Some("quic_settings.key_exchange_groups");
+        }
         match (&self.quic, &other.quic) {
             (Some(mine), Some(theirs)) => {
                 if mine.cert != theirs.cert {
                     Some("quic_settings.cert")
                 } else if mine.key != theirs.key {
                     Some("quic_settings.key")
+                } else if match (&mine.source, &theirs.source) {
+                    (Some(a), Some(b)) => !a.same_configuration(b),
+                    (None, None) => false,
+                    _ => true,
+                } {
+                    Some("quic_settings.certificate_source")
                 } else if mine.alpn_protocols != theirs.alpn_protocols {
                     Some("quic_settings.alpn_protocols")
                 } else if mine.client_ca_certs != theirs.client_ca_certs {
@@ -493,7 +508,9 @@ fn protocol_has_post_accept_logical_flows(protocol: &ServerProxyConfig) -> bool 
         ServerProxyConfig::Socks { udp_enabled, .. }
         | ServerProxyConfig::Mixed { udp_enabled, .. } => *udp_enabled,
         ServerProxyConfig::Hysteria2 { udp_enabled, .. } => *udp_enabled,
-        ServerProxyConfig::TuicV5 { .. } => true,
+        ServerProxyConfig::TuicV5 { .. }
+        | ServerProxyConfig::Wireguard(_)
+        | ServerProxyConfig::Xhttp(_) => true,
         ServerProxyConfig::Shadowsocks { .. }
         | ServerProxyConfig::Snell { .. }
         | ServerProxyConfig::Vless { .. }
@@ -859,6 +876,9 @@ impl ServerHandle {
         resolved_bind: &ResolvedBind,
     ) -> std::io::Result<u64> {
         self.check_reload_resolved(&config, resolved_bind)?;
+        if !self.slots.is_empty() {
+            crate::certificates::preflight(&config)?;
+        }
 
         let ServerConfig {
             protocol,

@@ -30,6 +30,8 @@ const MIN_TLS_BUFFER_SIZE: usize = 16 * 1024;
 /// Result of config validation containing server configs and expanded DNS groups.
 /// DNS resolvers are built at runtime from the expanded groups.
 pub struct ValidatedConfigs {
+    pub certificates: Vec<std::sync::Arc<crate::certificates::Source>>,
+    pub global_limits: Option<super::GlobalLimits>,
     pub configs: Vec<Config>,
     /// Expanded DNS groups in topological order (bootstrap deps first).
     pub dns_groups: Vec<ExpandedDnsGroup>,
@@ -44,7 +46,9 @@ pub struct ValidatedConfigs {
 /// - Expands DNS groups (composition, client chains) and validates them
 /// - Validates all ServerConfigs and TunConfigs against the groups and PEMs
 /// - Returns ValidatedConfigs containing configs and expanded DNS groups
-pub fn create_server_configs(all_configs: Vec<Config>) -> std::io::Result<ValidatedConfigs> {
+pub fn create_server_configs(mut all_configs: Vec<Config>) -> std::io::Result<ValidatedConfigs> {
+    let certificates = crate::certificates::configure(&mut all_configs)?;
+    let mut global_limits = None;
     // First pass: collect raw groups with unresolved references
     let mut raw_client_groups: HashMap<String, OneOrSome<ConfigSelection<ClientConfig>>> =
         HashMap::new();
@@ -82,6 +86,16 @@ pub fn create_server_configs(all_configs: Vec<Config>) -> std::io::Result<Valida
 
     for config in all_configs.into_iter() {
         match config {
+            Config::CertificateSource(_) => {}
+            Config::GlobalLimits(limits) => {
+                limits.validate()?;
+                if global_limits.replace(limits).is_some() {
+                    return Err(std::io::Error::other(
+                        "global_limits can only be specified once",
+                    ));
+                }
+            }
+
             Config::ClientConfigGroup(group) => {
                 if raw_client_groups
                     .insert(group.client_group.clone(), group.client_proxies)
@@ -174,7 +188,12 @@ pub fn create_server_configs(all_configs: Vec<Config>) -> std::io::Result<Valida
         let specs: Vec<DnsServerSpec> = group.dns_servers.iter().cloned().collect();
         let expanded_specs = expand_dns_specs(&specs, &client_groups, &named_pems, &group_names)?;
         let (final_server, rules) = expand_dns_policy(group, &expanded_specs)?;
+        let fake_ip = group.fake_ip.as_ref().and_then(|config| config.options());
+        if let Some(options) = &fake_ip {
+            options.validate()?;
+        }
         final_dns_groups.push(ExpandedDnsGroup {
+            fake_ip,
             name,
             specs: expanded_specs,
             final_server,
@@ -198,10 +217,15 @@ pub fn create_server_configs(all_configs: Vec<Config>) -> std::io::Result<Valida
     let mut result: Vec<Config> = server_configs.into_iter().map(Config::Server).collect();
     result.extend(tun_configs.into_iter().map(Config::TunServer));
 
-    Ok(ValidatedConfigs {
+    let validated = ValidatedConfigs {
+        certificates,
+        global_limits,
         configs: result,
         dns_groups: final_dns_groups,
-    })
+    };
+    #[cfg(unix)]
+    let validated = super::wireguard::share_clients(validated)?;
+    Ok(validated)
 }
 
 /// Resolves client group references using topological sort.
@@ -412,6 +436,7 @@ fn expand_dns_groups_composition(
             name.clone(),
             DnsConfigGroup {
                 dns_group: name,
+                fake_ip: group.fake_ip.clone(),
                 dns_servers: NoneOrSome::Some(specs),
                 final_server: group.final_server.clone(),
                 rules: group.rules.clone(),
@@ -464,7 +489,8 @@ fn extract_inline_dns(
         return Ok(());
     };
 
-    let has_policy = config.final_server.is_some() || !config.rules.is_empty();
+    let has_policy =
+        config.final_server.is_some() || !config.rules.is_empty() || config.fake_ip.is_some();
 
     // Empty means use default resolver, but a policy cannot exist without an
     // upstream to serve as its final fallback.
@@ -492,6 +518,7 @@ fn extract_inline_dns(
 
     let group = DnsConfigGroup {
         dns_group: generated_name.clone(),
+        fake_ip: config.fake_ip.take(),
         dns_servers: std::mem::replace(&mut config.servers, NoneOrSome::Unspecified),
         final_server: config.final_server.take(),
         rules: std::mem::take(&mut config.rules),
@@ -580,6 +607,7 @@ fn expand_dns_specs(
                 validate_client_chain_hop(hop, client_groups, named_pems)?;
             }
             expand_client_chain(&mut chain.hops, client_groups)?;
+            expand_wireguard_detours(&mut chain.hops, client_groups, named_pems)?;
             validate_direct_connector_positions(&chain.hops, expanded_chains.len())?;
             expanded_chains.push(chain);
         }
@@ -1344,6 +1372,16 @@ fn validate_server_config(
     rule_groups: &HashMap<String, Vec<RuleConfig>>,
     named_pems: &HashMap<String, String>,
 ) -> std::io::Result<()> {
+    if matches!(server_config.protocol, ServerProxyConfig::Wireguard(_))
+        != (server_config.transport == Transport::Udp)
+    {
+        return Err(std::io::Error::other(
+            "WireGuard requires UDP transport and a top-level listener",
+        ));
+    }
+    if let ServerProxyConfig::Wireguard(config) = &server_config.protocol {
+        config.validate()?;
+    }
     // First handle QUIC settings certificates
     if let Some(ref mut quic_settings) = server_config.quic_settings {
         embed_pem_from_map(&mut quic_settings.cert, named_pems);
@@ -1359,6 +1397,15 @@ fn validate_server_config(
         ));
     }
 
+    if let Some(quic) = &server_config.quic_settings {
+        quic.key_exchange_groups.validate_zero_rtt(matches!(
+            &server_config.protocol,
+            ServerProxyConfig::TuicV5 {
+                zero_rtt_handshake: true,
+                ..
+            }
+        ))?;
+    }
     if server_config.transport == Transport::Quic {
         match server_config.quic_settings {
             Some(ServerQuicConfig {
@@ -1440,13 +1487,16 @@ fn validate_server_config(
         )?;
     }
 
-    validate_server_proxy_config(
-        &mut server_config.protocol,
-        client_groups,
-        rule_groups,
-        named_pems,
-        false, // top-level, not inside TLS/Reality
-    )?;
+    super::xhttp::validate_server_transport(&server_config.protocol, &server_config.transport)?;
+    if !matches!(server_config.protocol, ServerProxyConfig::Wireguard(_)) {
+        validate_server_proxy_config(
+            &mut server_config.protocol,
+            client_groups,
+            rule_groups,
+            named_pems,
+            false, // top-level, not inside TLS/Reality
+        )?;
+    }
 
     Ok(())
 }
@@ -1575,6 +1625,9 @@ fn validate_client_vision_protocol(
     }
 
     match protocol {
+        ClientProxyConfig::Vless { encryption, .. } if !encryption.is_disabled() => Err(
+            std::io::Error::other("set Vision on VLESS when using native encryption"),
+        ),
         ClientProxyConfig::Vless { .. } => Ok(()),
         other_protocol => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1592,7 +1645,28 @@ fn validate_client_vision_protocol(
 /// Recursive validation of client proxy config structure (Vision rules, etc.)
 fn validate_client_proxy_structure(config: &ClientProxyConfig) -> std::io::Result<()> {
     match config {
+        ClientProxyConfig::Wireguard(_) => {
+            return Err(std::io::Error::other(
+                "WireGuard cannot be nested inside a stream protocol",
+            ));
+        }
         ClientProxyConfig::Tls(tls_config) => {
+            tls_config
+                .key_exchange_groups
+                .validate_vision(tls_config.vision)?;
+            if matches!(
+                &*tls_config.protocol,
+                ClientProxyConfig::Http {
+                    http_version: crate::config::HttpVersion::H2,
+                    ..
+                }
+            ) && !tls_config.alpn_protocols.is_unspecified()
+                && !tls_config.alpn_protocols.iter().any(|p| p == "h2")
+            {
+                return Err(std::io::Error::other(
+                    "HTTP/2 CONNECT requires h2 in TLS ALPN",
+                ));
+            }
             validate_client_vision_protocol(tls_config.vision, &tls_config.protocol, "TLS")?;
             validate_client_proxy_structure(&tls_config.protocol)?;
         }
@@ -1604,6 +1678,10 @@ fn validate_client_proxy_structure(config: &ClientProxyConfig) -> std::io::Resul
         }
         ClientProxyConfig::ShadowTls { protocol, .. } => {
             validate_client_proxy_structure(protocol)?;
+        }
+        ClientProxyConfig::Xhttp(config) => {
+            config.validate()?;
+            validate_client_proxy_structure(&config.protocol)?;
         }
         ClientProxyConfig::Websocket(ws_config) => {
             validate_client_proxy_structure(&ws_config.protocol)?;
@@ -1628,6 +1706,26 @@ fn validate_client_config(
     client_config: &mut ClientConfig,
     named_pems: &HashMap<String, String>,
 ) -> std::io::Result<()> {
+    if let ClientProxyConfig::Wireguard(wg) = &client_config.protocol {
+        wg.validate()?;
+        if !cfg!(unix) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "WireGuard requires Unix",
+            ));
+        }
+        if client_config.address.is_unspecified()
+            || client_config.address.port() == 0
+            || client_config.transport == Transport::Quic
+            || client_config.tcp_settings.is_some()
+            || client_config.quic_settings.is_some()
+            || client_config.bind_address_no_port
+        {
+            return Err(std::io::Error::other(
+                "WireGuard requires a UDP endpoint and cannot use TCP or QUIC settings",
+            ));
+        }
+    }
     let is_hysteria2 = client_config.protocol.is_hysteria2();
     if !is_hysteria2 && contains_hysteria2(&client_config.protocol) {
         return Err(std::io::Error::new(
@@ -1758,7 +1856,12 @@ fn validate_client_config(
     }
 
     validate_client_proxy_config(&mut client_config.protocol, named_pems)?;
-
+    if crate::xhttp::connector::contains(&client_config.protocol) {
+        crate::xhttp::connector::build(
+            client_config,
+            std::sync::Arc::new(crate::resolver::NativeResolver::new()),
+        )?;
+    }
     Ok(())
 }
 
@@ -1784,12 +1887,41 @@ fn validate_client_proxy_config(
     client_proxy_config: &mut ClientProxyConfig,
     named_pems: &HashMap<String, String>,
 ) -> std::io::Result<()> {
-    validate_client_proxy_structure(client_proxy_config)?;
+    if !matches!(client_proxy_config, ClientProxyConfig::Wireguard(_)) {
+        validate_client_proxy_structure(client_proxy_config)?;
+    }
 
     match client_proxy_config {
-        ClientProxyConfig::Reality {
-            short_id, protocol, ..
+        ClientProxyConfig::Vmess {
+            user_id, cipher, ..
         } => {
+            parse_uuid(user_id)?;
+            crate::vmess::DataCipher::try_from(cipher.as_str())?;
+        }
+        ClientProxyConfig::Vless {
+            encryption, vision, ..
+        } => {
+            if encryption.is_disabled() {
+                if *vision {
+                    return Err(std::io::Error::other(
+                        "VLESS-level Vision requires native encryption",
+                    ));
+                }
+            } else {
+                crate::vless::encryption::ClientEncryption::new(encryption.as_str())?;
+            }
+        }
+        ClientProxyConfig::Reality {
+            public_key,
+            short_id,
+            mldsa65_verify,
+            protocol,
+            ..
+        } => {
+            crate::reality::decode_public_key(public_key)?;
+            if let Some(key) = mldsa65_verify {
+                crate::reality::decode_mldsa65_verify(key)?;
+            }
             validate_reality_client_short_id(short_id)?;
 
             if short_id == DEFAULT_REALITY_SHORT_ID {
@@ -1821,6 +1953,9 @@ fn validate_client_proxy_config(
             validate_client_proxy_config(protocol, named_pems)?;
         }
 
+        ClientProxyConfig::Xhttp(config) => {
+            validate_client_proxy_config(&mut config.protocol, named_pems)?;
+        }
         ClientProxyConfig::Websocket(ws_config) => {
             validate_client_proxy_config(&mut ws_config.protocol, named_pems)?;
         }
@@ -1852,6 +1987,17 @@ fn validate_client_proxy_config(
     Ok(())
 }
 
+fn validate_outer_vision(enabled: bool, inner: &ServerProxyConfig) -> std::io::Result<()> {
+    if enabled
+        && !matches!(inner, ServerProxyConfig::Vless { decryption, .. } if decryption.is_disabled())
+    {
+        return Err(std::io::Error::other(
+            "outer Vision requires plain VLESS; use VLESS-level Vision with native encryption",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_server_proxy_config(
     server_proxy_config: &mut ServerProxyConfig,
     client_groups: &HashMap<String, Vec<ClientConfig>>,
@@ -1860,6 +2006,21 @@ fn validate_server_proxy_config(
     inside_tls_or_reality: bool,
 ) -> std::io::Result<()> {
     match server_proxy_config {
+        ServerProxyConfig::Wireguard(_) => {
+            return Err(std::io::Error::other(
+                "WireGuard cannot be nested inside a stream protocol",
+            ));
+        }
+        ServerProxyConfig::Xhttp(config) => {
+            config.validate()?;
+            validate_server_proxy_config(
+                &mut config.protocol,
+                client_groups,
+                rule_groups,
+                named_pems,
+                false,
+            )?;
+        }
         ServerProxyConfig::Naiveproxy { .. } if !inside_tls_or_reality => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1887,10 +2048,37 @@ fn validate_server_proxy_config(
                 ));
             }
         }
-        ServerProxyConfig::Vless { user_id, .. } => {
+        ServerProxyConfig::Vless {
+            user_id,
+            decryption,
+            vision,
+            encryption_limits,
+            fallback,
+            ..
+        } => {
+            if decryption.is_disabled() {
+                if *vision || encryption_limits.is_some() {
+                    return Err(std::io::Error::other(
+                        "VLESS-level Vision and encryption limits require native decryption",
+                    ));
+                }
+            } else {
+                if fallback.is_some() {
+                    return Err(std::io::Error::other(
+                        "native VLESS decryption cannot use a fallback",
+                    ));
+                }
+                crate::vless::encryption::ServerEncryption::new(
+                    decryption.as_str(),
+                    encryption_limits.unwrap_or_default(),
+                )?;
+            }
             parse_uuid(user_id)?;
         }
-        ServerProxyConfig::Vmess { user_id, .. } => {
+        ServerProxyConfig::Vmess {
+            user_id, cipher, ..
+        } => {
+            crate::vmess::DataCipher::try_from(cipher.as_str())?;
             parse_uuid(user_id)?;
         }
         ServerProxyConfig::Tls {
@@ -1900,6 +2088,10 @@ fn validate_server_proxy_config(
             reality_targets,
             tls_buffer_size,
         } => {
+            for target in tls_targets.values().chain(default_tls_target.as_deref()) {
+                target.key_exchange_groups.validate_vision(target.vision)?;
+            }
+
             if tls_targets.is_empty()
                 && default_tls_target.is_none()
                 && shadowtls_targets.is_empty()
@@ -1911,6 +2103,7 @@ fn validate_server_proxy_config(
                 ));
             }
             for tls_server_config in tls_targets.values_mut() {
+                validate_outer_vision(tls_server_config.vision, &tls_server_config.protocol)?;
                 embed_pem_from_map(&mut tls_server_config.cert, named_pems);
                 embed_pem_from_map(&mut tls_server_config.key, named_pems);
                 for cert in tls_server_config.client_ca_certs.iter_mut() {
@@ -1945,6 +2138,7 @@ fn validate_server_proxy_config(
                 }
             }
             if let Some(tls_server_config) = default_tls_target {
+                validate_outer_vision(tls_server_config.vision, &tls_server_config.protocol)?;
                 embed_pem_from_map(&mut tls_server_config.cert, named_pems);
                 embed_pem_from_map(&mut tls_server_config.key, named_pems);
                 for cert in tls_server_config.client_ca_certs.iter_mut() {
@@ -2016,6 +2210,10 @@ fn validate_server_proxy_config(
             }
 
             for (sni_hostname, reality_config) in reality_targets.iter_mut() {
+                if let Some(seed) = &reality_config.mldsa65_seed {
+                    crate::reality::decode_mldsa65_seed(seed)?;
+                }
+                validate_outer_vision(reality_config.vision, &reality_config.protocol)?;
                 if tls_targets.contains_key(sni_hostname) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -2134,6 +2332,7 @@ fn validate_tun_config(
     client_groups: &HashMap<String, Vec<ClientConfig>>,
     rule_groups: &HashMap<String, Vec<RuleConfig>>,
 ) -> std::io::Result<()> {
+    config.resource_limits.validate()?;
     // Validate ICMP requires TCP
     if !config.tcp_enabled && config.icmp_enabled {
         return Err(std::io::Error::new(
@@ -2218,6 +2417,7 @@ fn validate_rule_config(
             }
             // Then expand group references to inline configs
             expand_client_chain(&mut chain.hops, client_groups)?;
+            expand_wireguard_detours(&mut chain.hops, client_groups, named_pems)?;
             // Validate that direct connectors only appear at hop 0
             validate_direct_connector_positions(&chain.hops, chain_index)?;
         }
@@ -2374,6 +2574,32 @@ fn validate_direct_connector_positions(
             ));
         }
 
+        let is_wireguard = |e: &ConfigSelection<ClientConfig>| matches!(e, ConfigSelection::Config(c) if matches!(c.protocol, ClientProxyConfig::Wireguard(_)));
+        if match hop {
+            ClientChainHop::Single(e) => is_wireguard(e),
+            ClientChainHop::Pool(pool) => pool.iter().any(is_wireguard),
+        } {
+            return Err(std::io::Error::other(
+                "WireGuard must be the first hop of a client chain",
+            ));
+        }
+
+        let uses_quic_xhttp = |config: &ClientConfig| {
+            config.transport == Transport::Quic
+                && crate::xhttp::connector::contains(&config.protocol)
+        };
+        let quic_xhttp = match hop {
+            ClientChainHop::Single(ConfigSelection::Config(config)) => uses_quic_xhttp(config),
+            ClientChainHop::Pool(pool) => pool
+                .iter()
+                .any(|entry| matches!(entry, ConfigSelection::Config(c) if uses_quic_xhttp(c))),
+            _ => false,
+        };
+        if quic_xhttp {
+            return Err(std::io::Error::other(
+                "HTTP/3 XHTTP requires the first hop of the chain",
+            ));
+        }
         let has_hysteria2 = match hop {
             ClientChainHop::Single(ConfigSelection::Config(config)) => {
                 config.protocol.is_hysteria2()
@@ -2442,6 +2668,66 @@ fn validate_and_expand_selection(
             // Validate all configs in the group; expansion happens in expand_client_chain
             for mut config in group_configs.clone() {
                 validate_client_config(&mut config, named_pems)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expand carrier groups after the outer chain has been resolved, including
+/// WireGuard connectors supplied by a named client group.
+fn expand_wireguard_detours(
+    hops: &mut OneOrSome<ClientChainHop>,
+    groups: &HashMap<String, Vec<ClientConfig>>,
+    pems: &HashMap<String, String>,
+) -> std::io::Result<()> {
+    let expand = |entry: &mut ConfigSelection<ClientConfig>| -> std::io::Result<()> {
+        let ConfigSelection::Config(client) = entry else {
+            return Ok(());
+        };
+        let ClientProxyConfig::Wireguard(wg) = &mut client.protocol else {
+            return Ok(());
+        };
+        let Some(chain) = &mut wg.peer_client_chain else {
+            return Ok(());
+        };
+        if client.bind_interface.clone().into_option().is_some()
+            || client.inet4_bind_address.is_some()
+            || client.inet6_bind_address.is_some()
+            || client.routing_mark != 0
+        {
+            return Err(std::io::Error::other(
+                "WireGuard peer_client_chain conflicts with local UDP dialer settings",
+            ));
+        }
+        expand_client_chain(&mut chain.hops, groups)?;
+        for hop in chain.hops.iter_mut() {
+            let reject_wg = |e: &ConfigSelection<ClientConfig>| matches!(e,ConfigSelection::Config(c) if matches!(c.protocol,ClientProxyConfig::Wireguard(_)));
+            if match hop {
+                ClientChainHop::Single(e) => reject_wg(e),
+                ClientChainHop::Pool(pool) => pool.iter().any(reject_wg),
+            } {
+                return Err(std::io::Error::other(
+                    "WireGuard peer_client_chain cannot contain a WireGuard endpoint",
+                ));
+            }
+            validate_client_chain_hop(hop, groups, pems)?;
+        }
+        validate_direct_connector_positions(&chain.hops, 0)?;
+        if !chain_supports_udp(chain) {
+            return Err(std::io::Error::other(
+                "WireGuard peer_client_chain must support UDP",
+            ));
+        }
+        Ok(())
+    };
+    for hop in hops.iter_mut() {
+        match hop {
+            ClientChainHop::Single(e) => expand(e)?,
+            ClientChainHop::Pool(pool) => {
+                for e in pool.iter_mut() {
+                    expand(e)?;
+                }
             }
         }
     }
@@ -3129,8 +3415,11 @@ mod tests {
         let cert_dir = test_dir.path().join("certs");
         tokio::fs::create_dir_all(&cert_dir).await.unwrap();
 
-        let test_cert = "-----BEGIN CERTIFICATE-----\nTEST CERT CONTENT\n-----END CERTIFICATE-----";
-        let test_key = "-----BEGIN PRIVATE KEY-----\nTEST KEY CONTENT\n-----END PRIVATE KEY-----";
+        let identity = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
+        let cert = identity.cert.pem();
+        let key = identity.signing_key.serialize_pem();
+        let test_cert = cert.as_str();
+        let test_key = key.as_str();
 
         let cert_files = vec![
             ("quic.crt", test_cert),
@@ -3179,7 +3468,7 @@ mod tests {
             - matching_path: "/ws"
               protocol:
                 type: vmess
-                cipher: auto
+                cipher: any
                 user_id: "123e4567-e89b-42d3-a456-426614174000"
     shadowtls_targets:
       "shadow.com":
@@ -3262,6 +3551,7 @@ mod tests {
 
     fn http_proxy_config() -> ClientProxyConfig {
         ClientProxyConfig::Http {
+            http_version: Default::default(),
             username: None,
             password: None,
             resolve_hostname: false,
@@ -3487,6 +3777,9 @@ mod tests {
     async fn test_tun_icmp_requires_tcp() {
         // ICMP requires TCP to be enabled
         let tun_config = TunConfig {
+            sniff: None,
+            segmentation_offload: None,
+            resource_limits: Default::default(),
             device_name: Some("tun0".to_string()),
             device_fd: None,
             address: Some("10.0.0.1".parse().unwrap()),
@@ -3523,6 +3816,7 @@ mod tests {
         let mut reject = dns_policy_rule(DnsPolicyActionConfig::Reject);
         reject.no_drop = true;
         let group = DnsConfigGroup {
+            fake_ip: None,
             dns_group: "policy-dns".to_string(),
             dns_servers: NoneOrSome::Unspecified,
             final_server: Some("primary".to_string()),
@@ -3658,6 +3952,7 @@ mod tests {
             path: path.clone(),
         }];
         let group = DnsConfigGroup {
+            fake_ip: None,
             dns_group: "adblock-dns".to_string(),
             dns_servers: NoneOrSome::Unspecified,
             final_server: Some("system".to_string()),
@@ -3704,6 +3999,7 @@ mod tests {
     #[tokio::test]
     async fn test_dns_system_with_client_chain_rejected() {
         let configs = vec![Config::DnsConfigGroup(DnsConfigGroup {
+            fake_ip: None,
             dns_group: "test-dns".to_string(),
             final_server: None,
             rules: Vec::new(),
@@ -3752,6 +4048,7 @@ mod tests {
                 client_proxies: OneOrSome::One(ConfigSelection::Config(socks_config)),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "test-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -3797,6 +4094,7 @@ mod tests {
                 client_proxies: OneOrSome::One(ConfigSelection::Config(ClientConfig::default())),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "test-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -3833,6 +4131,9 @@ mod tests {
         proxy_config.address =
             crate::address::NetLocation::from_str("127.0.0.1:1080", None).unwrap();
         proxy_config.protocol = ClientProxyConfig::Vless {
+            encryption: Default::default(),
+            vision: false,
+            _invalid_decryption: (),
             user_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
             udp_enabled: true,
             packet_encoding: None,
@@ -3845,6 +4146,7 @@ mod tests {
                 client_proxies: OneOrSome::One(ConfigSelection::Config(proxy_config)),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "test-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -3888,6 +4190,7 @@ mod tests {
                 client_proxies: OneOrSome::One(ConfigSelection::Config(direct_config)),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "test-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -3930,6 +4233,9 @@ mod tests {
         proxy_config.address =
             crate::address::NetLocation::from_str("127.0.0.1:1080", None).unwrap();
         proxy_config.protocol = ClientProxyConfig::Vless {
+            encryption: Default::default(),
+            vision: false,
+            _invalid_decryption: (),
             user_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
             udp_enabled: true,
             packet_encoding: None,
@@ -3942,6 +4248,7 @@ mod tests {
                 client_proxies: OneOrSome::One(ConfigSelection::Config(proxy_config)),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "test-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -3981,6 +4288,7 @@ mod tests {
                 client_proxies: OneOrSome::One(ConfigSelection::Config(ClientConfig::default())),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "test-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4019,6 +4327,7 @@ mod tests {
                 client_proxies: OneOrSome::One(ConfigSelection::Config(ClientConfig::default())),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "test-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4058,6 +4367,7 @@ mod tests {
                 client_proxies: OneOrSome::One(ConfigSelection::Config(ClientConfig::default())),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "test-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4097,6 +4407,7 @@ mod tests {
                 client_proxies: OneOrSome::One(ConfigSelection::Config(ClientConfig::default())),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "test-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4131,6 +4442,7 @@ mod tests {
         // Group full-dns includes base-dns
         let configs = vec![
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "base-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4140,6 +4452,7 @@ mod tests {
                 ]),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "full-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4163,12 +4476,14 @@ mod tests {
         // C includes B, B includes A
         let configs = vec![
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "level-a".to_string(),
                 final_server: None,
                 rules: Vec::new(),
                 dns_servers: NoneOrSome::One(DnsServerSpec::Simple("udp://8.8.8.8".to_string())),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "level-b".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4178,6 +4493,7 @@ mod tests {
                 ]),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "level-c".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4201,12 +4517,14 @@ mod tests {
         // A includes B, B includes A - cycle!
         let configs = vec![
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "group-a".to_string(),
                 final_server: None,
                 rules: Vec::new(),
                 dns_servers: NoneOrSome::One(DnsServerSpec::Simple("group-b".to_string())),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "group-b".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4227,6 +4545,7 @@ mod tests {
     async fn test_dns_group_composition_unknown_ref() {
         // Reference to non-existent group
         let configs = vec![Config::DnsConfigGroup(DnsConfigGroup {
+            fake_ip: None,
             dns_group: "my-dns".to_string(),
             final_server: None,
             rules: Vec::new(),
@@ -4248,18 +4567,21 @@ mod tests {
         // Note: Using IP-based URLs to avoid network calls during tests
         let configs = vec![
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "bootstrap-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
                 dns_servers: NoneOrSome::One(DnsServerSpec::Simple("udp://8.8.8.8".to_string())),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "base-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
                 dns_servers: NoneOrSome::One(DnsServerSpec::Simple("tls://1.1.1.1".to_string())),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "full-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4304,6 +4626,7 @@ mod tests {
         // Server config references an existing dns_group
         let configs = vec![
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "my-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4327,6 +4650,7 @@ mod tests {
                 sniff: None,
                 rules: direct_allow_rule(),
                 dns: Some(DnsConfig {
+                    fake_ip: None,
                     final_server: None,
                     rules: Vec::new(),
                     servers: NoneOrSome::One(DnsServerSpec::Simple("my-dns".to_string())),
@@ -4357,6 +4681,7 @@ mod tests {
         // Server config with both group ref and URL in servers
         let configs = vec![
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "base-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4380,6 +4705,7 @@ mod tests {
                 sniff: None,
                 rules: direct_allow_rule(),
                 dns: Some(DnsConfig {
+                    fake_ip: None,
                     final_server: None,
                     rules: Vec::new(),
                     servers: NoneOrSome::Some(vec![
@@ -4418,12 +4744,14 @@ mod tests {
         // Server config with multiple group refs that need expansion
         let configs = vec![
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "fast-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
                 dns_servers: NoneOrSome::One(DnsServerSpec::Simple("udp://8.8.8.8".to_string())),
             }),
             Config::DnsConfigGroup(DnsConfigGroup {
+                fake_ip: None,
                 dns_group: "secure-dns".to_string(),
                 final_server: None,
                 rules: Vec::new(),
@@ -4447,6 +4775,7 @@ mod tests {
                 sniff: None,
                 rules: direct_allow_rule(),
                 dns: Some(DnsConfig {
+                    fake_ip: None,
                     final_server: None,
                     rules: Vec::new(),
                     servers: NoneOrSome::Some(vec![
@@ -4501,6 +4830,7 @@ mod tests {
             sniff: None,
             rules: direct_allow_rule(),
             dns: Some(DnsConfig {
+                fake_ip: None,
                 final_server: None,
                 rules: Vec::new(),
                 servers: NoneOrSome::One(DnsServerSpec::Simple("nonexistent-dns".to_string())),

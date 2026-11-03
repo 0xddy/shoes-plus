@@ -9,3 +9,5 @@ mod vmess_handler;
 mod vmess_stream;
 pub use auth::VmessAuthKey;
 pub use vmess_handler::{VmessTcpClientHandler, VmessTcpServerHandler};
+
+pub(crate) use vmess_handler::DataCipher;

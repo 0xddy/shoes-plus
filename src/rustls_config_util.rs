@@ -13,13 +13,58 @@ pub fn create_client_config(
     tls13_only: bool,
     use_native_roots: bool,
 ) -> rustls::ClientConfig {
-    let builder = rustls::ClientConfig::builder_with_provider(get_crypto_provider());
-    let builder = if tls13_only {
+    try_create_client_config(
+        verify_webpki,
+        server_fingerprints,
+        alpn_protocols,
+        enable_sni,
+        client_key_and_cert,
+        tls13_only,
+        use_native_roots,
+    )
+    .expect("invalid TLS client configuration")
+}
+
+pub(crate) fn try_create_client_config(
+    verify_webpki: bool,
+    server_fingerprints: Vec<String>,
+    alpn_protocols: Vec<String>,
+    enable_sni: bool,
+    client_key_and_cert: Option<(Vec<u8>, Vec<u8>)>,
+    tls13_only: bool,
+    use_native_roots: bool,
+) -> std::io::Result<rustls::ClientConfig> {
+    try_client_config_with_groups(
+        verify_webpki,
+        server_fingerprints,
+        alpn_protocols,
+        enable_sni,
+        client_key_and_cert,
+        tls13_only,
+        use_native_roots,
+        &Default::default(),
+    )
+}
+
+pub(crate) fn try_client_config_with_groups(
+    verify_webpki: bool,
+    server_fingerprints: Vec<String>,
+    alpn_protocols: Vec<String>,
+    enable_sni: bool,
+    client_key_and_cert: Option<(Vec<u8>, Vec<u8>)>,
+    tls13_only: bool,
+    use_native_roots: bool,
+    groups: &crate::config::TlsKeyExchangeGroups,
+) -> std::io::Result<rustls::ClientConfig> {
+    let builder = rustls::ClientConfig::builder_with_provider(provider_with_groups(groups));
+    let builder = if tls13_only || groups.requires_hybrid() {
         builder
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
+            .map_err(std::io::Error::other)?
     } else {
-        builder.with_safe_default_protocol_versions().unwrap()
+        builder
+            .with_safe_default_protocol_versions()
+            .map_err(std::io::Error::other)?
     };
 
     let builder = if verify_webpki {
@@ -29,7 +74,7 @@ pub fn create_client_config(
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(ServerFingerprintVerifier {
                     supported_algs: get_supported_algorithms(),
-                    server_fingerprints: process_fingerprints(&server_fingerprints).unwrap(),
+                    server_fingerprints: process_fingerprints(&server_fingerprints)?,
                     certificate_verifier: Some(certificate_verifier),
                 }))
         } else {
@@ -42,7 +87,7 @@ pub fn create_client_config(
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(ServerFingerprintVerifier {
                 supported_algs: get_supported_algorithms(),
-                server_fingerprints: process_fingerprints(&server_fingerprints).unwrap(),
+                server_fingerprints: process_fingerprints(&server_fingerprints)?,
                 certificate_verifier: None,
             }))
     } else {
@@ -55,13 +100,14 @@ pub fn create_client_config(
         Some((key_bytes, cert_bytes)) => {
             // Parse all certificates from the PEM file (client cert + intermediates if any)
             let certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(&cert_bytes)
-                .map(|cert| cert.unwrap().into_owned())
-                .collect();
+                .map(|cert| cert.map(|c| c.into_owned()).map_err(std::io::Error::other))
+                .collect::<std::io::Result<_>>()?;
 
-            let privkey = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_bytes).unwrap();
+            let privkey = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_bytes)
+                .map_err(std::io::Error::other)?;
             builder
                 .with_client_auth_cert(certs, privkey)
-                .expect("Could not parse client certificate")
+                .map_err(std::io::Error::other)?
         }
         None => builder.with_no_client_auth(),
     };
@@ -72,7 +118,10 @@ pub fn create_client_config(
         .collect();
 
     config.enable_sni = enable_sni;
-    config
+    if groups.requires_hybrid() {
+        config.enable_early_data = false;
+    }
+    Ok(config)
 }
 
 #[derive(Debug)]
@@ -329,40 +378,72 @@ pub fn create_server_config(
     alpn_protocols: &[String],
     client_fingerprints: &[String],
 ) -> rustls::ServerConfig {
-    // Parse all certificates from the PEM file (server cert + intermediates)
-    let certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(cert_bytes)
-        .map(|cert| cert.unwrap().into_owned())
-        .collect();
+    try_create_server_config(
+        cert_bytes,
+        key_bytes,
+        ca_cert_bytes,
+        alpn_protocols,
+        client_fingerprints,
+        &Default::default(),
+    )
+    .expect("invalid server TLS configuration")
+}
 
-    log::debug!(
-        "TLS server config: loaded {} certificate(s) in chain",
-        certs.len()
-    );
+pub fn try_create_server_config(
+    cert_bytes: &[u8],
+    key_bytes: &[u8],
+    ca_cert_bytes: Vec<Vec<u8>>,
+    alpn_protocols: &[String],
+    client_fingerprints: &[String],
+    key_exchange_groups: &crate::config::TlsKeyExchangeGroups,
+) -> std::io::Result<rustls::ServerConfig> {
+    try_create_server_config_with_source(
+        cert_bytes,
+        key_bytes,
+        ca_cert_bytes,
+        alpn_protocols,
+        client_fingerprints,
+        key_exchange_groups,
+        None,
+    )
+}
 
-    let privkey = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_bytes).unwrap();
-
+pub fn try_create_server_config_with_source(
+    cert_bytes: &[u8],
+    key_bytes: &[u8],
+    ca_cert_bytes: Vec<Vec<u8>>,
+    alpn_protocols: &[String],
+    client_fingerprints: &[String],
+    key_exchange_groups: &crate::config::TlsKeyExchangeGroups,
+    source: Option<&Arc<crate::certificates::Source>>,
+) -> std::io::Result<rustls::ServerConfig> {
     let webpki_verifier = if ca_cert_bytes.is_empty() {
         None
     } else {
         let mut store = rustls::RootCertStore::empty();
         for ca_cert in ca_cert_bytes.into_iter() {
             let ca_cert = rustls::pki_types::CertificateDer::from_pem_slice(&ca_cert)
-                .unwrap()
+                .map_err(std::io::Error::other)?
                 .into_owned();
-            store.add(ca_cert).unwrap();
+            store.add(ca_cert).map_err(std::io::Error::other)?;
         }
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(store),
             get_crypto_provider(),
         )
         .build()
-        .unwrap();
+        .map_err(std::io::Error::other)?;
         Some(verifier)
     };
 
-    let builder = rustls::ServerConfig::builder_with_provider(get_crypto_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap();
+    let builder =
+        rustls::ServerConfig::builder_with_provider(provider_with_groups(key_exchange_groups));
+    let builder = if key_exchange_groups.requires_hybrid() {
+        builder.with_protocol_versions(&[&rustls::version::TLS13])
+    } else {
+        builder.with_safe_default_protocol_versions()
+    }
+    .map_err(std::io::Error::other)?;
     // Always wraps in ClientFingerprintVerifier even for CA-only auth, because
     // WebPkiClientVerifier's root_hint_subjects() leaks CA names to unauthenticated clients.
     let builder = if client_fingerprints.is_empty() && webpki_verifier.is_none() {
@@ -371,12 +452,21 @@ pub fn create_server_config(
         builder.with_client_cert_verifier(Arc::new(ClientFingerprintVerifier {
             supported_algs: get_supported_algorithms(),
             webpki_verifier,
-            client_fingerprints: process_fingerprints(client_fingerprints).unwrap(),
+            client_fingerprints: process_fingerprints(client_fingerprints)?,
         }))
     };
-    let mut config = builder
-        .with_single_cert(certs, privkey)
-        .expect("bad certificate/key");
+    let mut config = if let Some(source) = source {
+        builder.with_cert_resolver(source.clone())
+    } else {
+        let certs = rustls::pki_types::CertificateDer::pem_slice_iter(cert_bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(std::io::Error::other)?;
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_bytes)
+            .map_err(std::io::Error::other)?;
+        builder
+            .with_single_cert(certs, key)
+            .map_err(std::io::Error::other)?
+    };
 
     config.alpn_protocols = alpn_protocols
         .iter()
@@ -384,10 +474,13 @@ pub fn create_server_config(
         .collect();
 
     config.max_fragment_size = None;
-    config.max_early_data_size = u32::MAX;
+    if key_exchange_groups.requires_hybrid() {
+        config.max_early_data_size = 0;
+        config.send_half_rtt_data = false;
+    }
     config.ignore_client_order = true;
 
-    config
+    Ok(config)
 }
 
 pub fn process_fingerprints(client_fingerprints: &[String]) -> std::io::Result<BTreeSet<Vec<u8>>> {
@@ -526,4 +619,15 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(&first, &second));
         }
     }
+}
+
+fn provider_with_groups(
+    groups: &crate::config::TlsKeyExchangeGroups,
+) -> Arc<rustls::crypto::CryptoProvider> {
+    let Some(groups) = groups.groups() else {
+        return get_crypto_provider();
+    };
+    let mut provider = (*get_crypto_provider()).clone();
+    provider.kx_groups = groups.iter().map(|group| group.rustls_group()).collect();
+    Arc::new(provider)
 }

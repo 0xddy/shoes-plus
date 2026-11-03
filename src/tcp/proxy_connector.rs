@@ -35,6 +35,23 @@ use crate::tcp::tcp_handler::TcpClientSetupResult;
 /// - `TcpClientConnector`: For all proxy protocols (SOCKS5, HTTP, VMess, VLESS, etc.)
 #[async_trait]
 pub trait ProxyConnector: Send + Sync + Debug {
+    async fn prepare_target(
+        &self,
+        target: ResolvedLocation,
+        _: &std::sync::Arc<dyn crate::resolver::Resolver>,
+    ) -> std::io::Result<ResolvedLocation> {
+        Ok(target)
+    }
+    async fn try_reuse_tcp_stream(
+        &self,
+        _: &ResolvedLocation,
+    ) -> std::io::Result<Option<TcpClientSetupResult>> {
+        Ok(None)
+    }
+    fn xhttp_client(&self) -> Option<&std::sync::Arc<crate::xhttp::client::Client>> {
+        None
+    }
+
     /// Returns the proxy server address.
     ///
     /// This is used to determine where the SocketConnector should connect to

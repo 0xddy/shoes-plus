@@ -15,7 +15,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::http_handler::setup_http_server_stream_inner;
+use crate::http_handler::setup_http_server_stream_resolved;
 use crate::resolver::Resolver;
 use crate::socks_handler::{VER_SOCKS5, setup_socks_server_stream_inner};
 use crate::stream_reader::StreamReader;
@@ -27,6 +27,8 @@ use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 /// appropriate handler implementation.
 #[derive(Debug)]
 pub struct MixedTcpServerHandler {
+    _retired: tokio_util::sync::DropGuard,
+    retirement: tokio_util::sync::CancellationToken,
     /// Authentication for both HTTP and SOCKS5
     auth_info: Option<(String, String)>,
     /// Pre-computed HTTP auth token (base64 encoded)
@@ -61,7 +63,10 @@ impl MixedTcpServerHandler {
             .as_ref()
             .map(|(username, password)| BASE64.encode(format!("{username}:{password}")));
 
+        let retirement = tokio_util::sync::CancellationToken::new();
         Self {
+            _retired: retirement.clone().drop_guard(),
+            retirement,
             auth_info,
             http_auth_token,
             udp_enabled,
@@ -109,11 +114,13 @@ impl TcpServerHandler for MixedTcpServerHandler {
                 first_byte
             );
 
-            setup_http_server_stream_inner(
+            setup_http_server_stream_resolved(
                 self.http_auth_token.as_deref(),
                 server_stream,
                 stream_reader,
                 self.proxy_selector.clone(),
+                self.resolver.clone(),
+                Some(self.retirement.clone()),
             )
             .await
         }

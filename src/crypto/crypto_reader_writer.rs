@@ -5,7 +5,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 
-use crate::reality::{RealityReader, RealityWriter};
+use super::tls_reader_writer::{TlsReader as RealityReader, TlsWriter as RealityWriter};
 
 /// Unified reader that works with both Rustls and REALITY connections
 pub enum CryptoReader<'a> {

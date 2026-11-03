@@ -257,7 +257,7 @@ where
     // removal reaches it before or after authentication. It also covers classic
     // non-metered inbounds: a handler that detaches ownership captures this task-
     // local context through `spawn_connection_until_cancelled` before returning.
-    let conn = ConnContext::new_child(&connection_cancel);
+    let conn = ConnContext::for_accepted(&connection_cancel, source)?;
     if metered {
         let stream = TrafficMeterStream::new(stream, Arc::clone(&conn));
         scope_connection_until_cancelled(
@@ -316,10 +316,32 @@ pub async fn process_stream<AS>(
 where
     AS: AsyncStream + 'static,
 {
-    let setup_server_stream_future = timeout(
+    process_stream_with_timeout(
+        stream,
+        server_handler,
+        resolver,
+        permit,
+        fallback_gate,
+        source,
         Duration::from_secs(60),
-        setup_server_stream(stream, server_handler),
-    );
+    )
+    .await
+}
+
+pub(crate) async fn process_stream_with_timeout<AS>(
+    stream: AS,
+    server_handler: Arc<dyn TcpServerHandler>,
+    resolver: Arc<dyn Resolver>,
+    permit: HandshakePermit,
+    fallback_gate: Arc<HandshakeGate>,
+    source: Option<IpAddr>,
+    setup_timeout: Duration,
+) -> std::io::Result<()>
+where
+    AS: AsyncStream + 'static,
+{
+    let setup_server_stream_future =
+        timeout(setup_timeout, setup_server_stream(stream, server_handler));
 
     let setup_result = match setup_server_stream_future.await {
         Ok(Ok(r)) => r,
@@ -967,6 +989,7 @@ async fn start_tcp_or_quic_servers(
     replay_scope: InboundReplayScope,
     resolved_bind: Option<ResolvedBind>,
 ) -> std::io::Result<ServerHandle> {
+    crate::certificates::preflight(&config)?;
     let resolved_bind = match resolved_bind {
         Some(resolved) => {
             resolved.check_matches(&config.bind_location)?;
@@ -988,7 +1011,18 @@ async fn start_tcp_or_quic_servers(
             )
             .await?
         }
-        Transport::Udp => todo!(),
+        #[cfg(unix)]
+        Transport::Udp => {
+            crate::wireguard::start(config.clone(), resolver, users, replay_scope, resolved_bind)
+                .await?
+        }
+        #[cfg(not(unix))]
+        Transport::Udp => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "WireGuard requires Unix",
+            ));
+        }
     };
 
     if handle.listener_count() == 0 {

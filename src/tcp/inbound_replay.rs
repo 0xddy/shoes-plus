@@ -16,11 +16,11 @@ use crate::replay_filter::ReplayFilter;
 use crate::shadowsocks::salt_checker::SaltChecker;
 
 /// A VMess auth id can be fresh for 120 seconds on either side of its timestamp.
-/// Remembering it for the whole 240-second admissible interval leaves no replay gap.
-pub(crate) const VMESS_AUTH_ID_WINDOW: Duration = Duration::from_secs(240);
+/// Retain the inclusive 240-second interval plus its final wall-clock second.
+pub(crate) const VMESS_AUTH_ID_WINDOW: Duration = Duration::from_secs(241);
 
-/// SIP022 only requires an AEAD salt to be retained for 60 seconds.
-pub(crate) const SHADOWSOCKS_SALT_WINDOW: Duration = Duration::from_secs(60);
+/// The ±30s SIP022 freshness check accepts both endpoint seconds.
+pub(crate) const SHADOWSOCKS_SALT_WINDOW: Duration = Duration::from_secs(61);
 
 pub(crate) type VmessAuthIdFilter = Arc<Mutex<ReplayFilter>>;
 pub(crate) type ShadowsocksSaltFilter = Arc<Mutex<dyn SaltChecker>>;

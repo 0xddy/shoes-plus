@@ -9,16 +9,17 @@ use async_trait::async_trait;
 use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncStream;
 use crate::config::VlessPacketEncoding;
-use crate::crypto::{CryptoConnection, CryptoTlsStream, perform_crypto_handshake};
-use crate::reality::{CipherSuite, RealityClientConfig, RealityClientConnection};
+use crate::crypto::{CryptoConnection, CryptoTlsStream, TlsReadMode};
+use crate::reality::{CipherSuite, RealityClientConfig, parse_server_name};
 use crate::tcp::tcp_handler::{TcpClientHandler, TcpClientSetupResult};
 
 /// REALITY client handler using buffered Connection API
 ///
 /// This handler establishes REALITY-obfuscated TLS connections using
-/// the buffered sans-I/O pattern with RealityClientConnection.
+/// the authenticated rustls handshake.
 #[derive(Debug)]
 pub struct RealityClientHandler {
+    mldsa65_verify: Option<crate::reality::Mldsa65VerifyKey>,
     public_key: [u8; 32],
     short_id: [u8; 8],
     server_name: rustls::pki_types::ServerName<'static>,
@@ -45,6 +46,7 @@ impl RealityClientHandler {
         handler: Box<dyn TcpClientHandler>,
     ) -> Self {
         Self {
+            mldsa65_verify: None,
             public_key,
             short_id,
             server_name,
@@ -62,6 +64,7 @@ impl RealityClientHandler {
         packet_encoding: Option<VlessPacketEncoding>,
     ) -> Self {
         Self {
+            mldsa65_verify: None,
             public_key,
             short_id,
             server_name,
@@ -74,9 +77,13 @@ impl RealityClientHandler {
         }
     }
 
+    pub fn with_mldsa65_verify(mut self, key: Option<crate::reality::Mldsa65VerifyKey>) -> Self {
+        self.mldsa65_verify = key;
+        self
+    }
     async fn setup_client_stream_common(
         &self,
-        mut client_stream: Box<dyn AsyncStream>,
+        client_stream: Box<dyn AsyncStream>,
     ) -> std::io::Result<CryptoTlsStream<Box<dyn AsyncStream>>> {
         let server_name_str = match &self.server_name {
             rustls::pki_types::ServerName::DnsName(name) => name.as_ref(),
@@ -94,28 +101,62 @@ impl RealityClientHandler {
             }
         };
 
-        log::debug!("REALITY CLIENT: Creating buffered RealityClientConnection");
         let reality_config = RealityClientConfig {
             public_key: self.public_key,
             short_id: self.short_id,
-            server_name: server_name_str.to_string(),
+            server_name: parse_server_name(server_name_str)?,
+            mldsa65_verify: self.mldsa65_verify.clone(),
             cipher_suites: self.cipher_suites.clone(),
         };
 
-        let reality_conn = RealityClientConnection::new(reality_config)?;
+        let reality_conn = reality_config.create_connection()?;
 
         log::debug!("REALITY CLIENT: Creating Connection");
-        let mut connection = CryptoConnection::new_reality_client(reality_conn);
+        let connection = CryptoConnection::from(reality_conn);
 
-        perform_crypto_handshake(&mut connection, &mut client_stream, 16384).await?;
+        let tls_stream = CryptoTlsStream::handshake(
+            client_stream,
+            connection,
+            if matches!(self.handler, RealityInnerClientHandler::VisionVless { .. }) {
+                TlsReadMode::PreserveRecords
+            } else {
+                TlsReadMode::Stream
+            },
+            &[],
+        )
+        .await?;
         log::debug!("REALITY CLIENT: Handshake completed successfully");
 
-        Ok(CryptoTlsStream::new(client_stream, connection))
+        Ok(tls_stream)
     }
 }
 
 #[async_trait]
 impl TcpClientHandler for RealityClientHandler {
+    async fn try_reuse_tcp_stream(
+        &self,
+        target: &ResolvedLocation,
+    ) -> std::io::Result<Option<TcpClientSetupResult>> {
+        match &self.handler {
+            RealityInnerClientHandler::Default(handler) => {
+                handler.try_reuse_tcp_stream(target).await
+            }
+            _ => Ok(None),
+        }
+    }
+    async fn prepare_target(
+        &self,
+        target: ResolvedLocation,
+        resolver: &std::sync::Arc<dyn crate::resolver::Resolver>,
+    ) -> std::io::Result<ResolvedLocation> {
+        match &self.handler {
+            RealityInnerClientHandler::Default(handler) => {
+                handler.prepare_target(target, resolver).await
+            }
+            _ => Ok(target),
+        }
+    }
+
     async fn setup_client_tcp_stream(
         &self,
         client_stream: Box<dyn AsyncStream>,
@@ -125,6 +166,7 @@ impl TcpClientHandler for RealityClientHandler {
 
         match self.handler {
             RealityInnerClientHandler::Default(ref handler) => {
+                handler.validate_alpn(tls_stream.alpn_protocol())?;
                 handler
                     .setup_client_tcp_stream(Box::new(tls_stream), remote_location)
                     .await

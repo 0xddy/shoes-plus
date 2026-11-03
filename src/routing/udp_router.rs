@@ -847,7 +847,10 @@ impl<'a> UdpRouter<'a> {
                     if self.sessions.len()
                         + self.pending_creates.len()
                         + self.pending_shutdowns.len()
-                        >= MAX_UDP_FLOWS
+                        >= crate::resources::limits()
+                            .max_udp_destinations
+                            .unwrap_or(MAX_UDP_FLOWS)
+                            .min(MAX_UDP_FLOWS)
                     {
                         debug!(
                             "UDP flow limit reached, dropping new flow for {}",

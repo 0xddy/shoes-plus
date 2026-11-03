@@ -9,7 +9,7 @@ use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_chain::ClientProxyChain;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::crypto::{CryptoConnection, CryptoTlsStream, perform_crypto_handshake};
+use crate::crypto::{CryptoConnection, CryptoTlsStream, TlsReadMode};
 use crate::dynamic::spawn_connection_until_cancelled;
 use crate::resolver::Resolver;
 use crate::shadow_tls::{ParsedClientHello, parse_server_hello};
@@ -20,10 +20,11 @@ use crate::tls_server_handler::InnerProtocol;
 use crate::util::{allocate_vec, write_all};
 use crate::vless::tls_deframer::TlsDeframer;
 
-use super::{RealityServerConfig, RealityServerConnection};
+use super::{RealityServerConfig, reality_hello::validate_server_key_share};
 
 #[derive(Debug)]
 pub struct RealityServerTarget {
+    pub mldsa65_key: Option<Arc<aws_lc_rs::signature::PqdsaKeyPair>>,
     pub private_key: [u8; 32],
     pub short_ids: Vec<[u8; 8]>,
     pub dest: NetLocation,
@@ -56,12 +57,20 @@ pub struct RealityServerTarget {
 ///   - Auth succeeded: build REALITY response matching dest's structure
 #[inline]
 pub async fn setup_reality_server_stream(
-    mut server_stream: Box<dyn AsyncStream>,
+    server_stream: Box<dyn AsyncStream>,
     target: &RealityServerTarget,
     parsed_client_hello: ParsedClientHello,
     resolver: &Arc<dyn Resolver>,
 ) -> std::io::Result<TcpServerSetupResult> {
     let client_hello_frame = &parsed_client_hello.client_hello_frame;
+    let server_stream: Box<dyn AsyncStream> =
+        match parsed_client_hello.client_reader.unparsed_data_owned() {
+            Some(pending) => Box::new(crate::prepend_stream::PrependStream::new(
+                server_stream,
+                Some(pending),
+            )),
+            None => server_stream,
+        };
     log::debug!(
         "REALITY ClientHello frame length: {}",
         client_hello_frame.len()
@@ -122,6 +131,7 @@ pub async fn setup_reality_server_stream(
     }
 
     let reality_config = RealityServerConfig {
+        mldsa65_key: target.mldsa65_key.clone(),
         private_key: target.private_key,
         short_ids: target.short_ids.clone(),
         dest: target.dest.clone(),
@@ -131,157 +141,30 @@ pub async fn setup_reality_server_stream(
         cipher_suites: target.cipher_suites.clone(),
     };
 
-    let mut reality_conn = RealityServerConnection::new(reality_config)?;
+    let auth_result =
+        reality_config.authenticate_client_hello(&parsed_client_hello.client_hello_record);
 
-    let auth_result = reality_conn.validate_client_hello(client_hello_frame);
-
-    // Read dest response until we have enough records. Use 512-byte heuristic like XTLS/REALITY:
-    // first encrypted record > 512 bytes = combined mode, <= 512 bytes = separate mode
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut deframer = TlsDeframer::new();
-    let mut dest_records: Vec<Bytes> = Vec::new();
-    let mut buf = allocate_vec(8192).into_boxed_slice();
-    let mut dest_handshake_success = false;
-    let mut dest_record_parse_error = None;
-
-    loop {
-        let new_records = match timeout_at(deadline, dest_stream.read(&mut buf)).await {
-            Ok(Ok(0)) => {
-                log::warn!(
-                    "REALITY: Dest {} closed during the TLS handshake",
-                    target.dest
-                );
-                return Err(std::io::Error::other(
-                    "REALITY: Dest connection closed during TLS handshake",
-                ));
-            }
-            Ok(Ok(n)) => {
-                deframer.feed(&buf[..n]);
-                match deframer.next_records() {
-                    Ok(records) => records,
-                    Err(e) => {
-                        dest_record_parse_error = Some(e.to_string());
-                        break;
-                    }
-                }
-            }
-            Ok(Err(e)) => {
-                log::warn!(
-                    "REALITY: Failed to read TLS handshake from dest {}: {}",
-                    target.dest,
-                    e
-                );
-                return Err(std::io::Error::other(format!(
-                    "REALITY: Error reading from dest: {}",
-                    e
-                )));
-            }
-            Err(_) => {
-                log::debug!("REALITY: Timeout reading from dest");
-                break;
-            }
-        };
-
-        // When we get the first record (ServerHello), check if dest supports TLS 1.3
-        if dest_records.is_empty() && !new_records.is_empty() {
-            match parse_server_hello(&new_records[0]) {
-                Ok(parsed) => {
-                    if !parsed.is_tls13 {
-                        log::warn!(
-                            "REALITY: Dest {} is TLS 1.2, falling back to transparent forward",
-                            target.dest
-                        );
-                        let completion = start_forward_to_dest(
-                            server_stream,
-                            dest_stream,
-                            new_records,
-                            deframer.into_remaining_data(),
-                        );
-                        return Ok(TcpServerSetupResult::UnauthenticatedFallbackHandled(
-                            completion,
-                        ));
-                    }
-                    log::debug!("REALITY: Dest confirmed TLS 1.3");
-                }
-                Err(e) => {
-                    log::warn!("REALITY: Failed to parse dest ServerHello: {}", e);
-                    let completion = start_forward_to_dest(
-                        server_stream,
-                        dest_stream,
-                        new_records,
-                        deframer.into_remaining_data(),
-                    );
-                    return Ok(TcpServerSetupResult::UnauthenticatedFallbackHandled(
-                        completion,
-                    ));
-                }
-            }
-        }
-
-        dest_records.extend(new_records);
-
-        // Separate mode: first encrypted record is small, need more records
-        // Keep reading until we have 6 records (SH + CCS + 4 encrypted) or timeout
-        // Note: Some servers send NewSessionTicket as a 7th record, but we don't need it
-        if dest_records.len() >= 6 {
-            log::debug!(
-                "REALITY: Separate mode detected, got {} records",
-                dest_records.len()
-            );
-            dest_handshake_success = true;
-            break;
-        } else if dest_records.len() >= 3 {
-            // Check if we have enough records using the 512-byte heuristic
-            // Records: [0]=ServerHello, [1]=CCS, [2..]=encrypted handshake
-            let first_encrypted = &dest_records[2];
-            if first_encrypted.len() > 512 {
-                // Combined mode: first encrypted record > 512 bytes contains all messages
-                log::debug!(
-                    "REALITY: Combined mode detected (first encrypted record {} bytes > 512)",
-                    first_encrypted.len()
-                );
-                dest_handshake_success = true;
-                break;
-            }
-        }
-    }
-
-    let remaining_data = deframer.into_remaining_data();
-
-    if !dest_handshake_success {
-        if let Some(error) = dest_record_parse_error {
-            log::warn!(
-                "REALITY: Failed to parse TLS records from dest {}: {}; falling back to transparent forward",
-                target.dest,
-                error
-            );
-        } else {
-            log::warn!(
-                "REALITY: Dest handshake failed (got {} records), falling back to transparent forward",
-                dest_records.len()
-            );
-        }
-        let completion =
-            start_forward_to_dest(server_stream, dest_stream, dest_records, remaining_data);
+    let TargetFlight {
+        records: dest_records,
+        remaining: remaining_data,
+        usable,
+    } = read_target_flight(&mut *dest_stream, &target.dest, auth_result.is_ok()).await?;
+    if !usable {
         return Ok(TcpServerSetupResult::UnauthenticatedFallbackHandled(
-            completion,
+            start_forward_to_dest(server_stream, dest_stream, dest_records, remaining_data),
         ));
     }
-
-    log::debug!(
-        "REALITY: Read {} records from dest ({} bytes remaining)",
-        dest_records.len(),
-        remaining_data.len()
-    );
 
     // Branch based on auth result. Permission failures and malformed authentication
     // material are both peer-controlled probe outcomes, so forward them to the
     // configured destination without raising a production error.
-    match auth_result {
+    let authenticated = match auth_result {
         Err(e)
             if matches!(
                 e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidData
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::UnexpectedEof
             ) =>
         {
             log::debug!(
@@ -300,18 +183,35 @@ pub async fn setup_reality_server_stream(
             return Err(e);
         }
 
-        Ok(()) => {}
-    }
+        Ok(hello) => hello,
+    };
 
     log::debug!("REALITY: Auth succeeded, building response matching dest structure");
 
+    let reality_conn = match authenticated.into_connection(&dest_records) {
+        Ok(conn) => conn,
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            return Ok(TcpServerSetupResult::UnauthenticatedFallbackHandled(
+                start_forward_to_dest(server_stream, dest_stream, dest_records, remaining_data),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     drop(dest_stream);
-    reality_conn.build_server_response(dest_records)?;
 
-    let mut connection = CryptoConnection::new_reality_server(reality_conn);
-    perform_crypto_handshake(&mut connection, &mut server_stream, 16384).await?;
+    let connection = CryptoConnection::from(reality_conn);
+    let tls_stream = CryptoTlsStream::handshake(
+        server_stream,
+        connection,
+        if matches!(target.inner_protocol, InnerProtocol::VisionVless(_)) {
+            TlsReadMode::PreserveRecords
+        } else {
+            TlsReadMode::Stream
+        },
+        &[],
+    )
+    .await?;
 
-    let tls_stream = CryptoTlsStream::new(server_stream, connection);
     log::debug!("REALITY: TLS 1.3 handshake completed successfully");
 
     match &target.inner_protocol {
@@ -337,6 +237,154 @@ pub async fn setup_reality_server_stream(
             .await
         }
     }
+}
+
+struct TargetFlight {
+    records: Vec<Bytes>,
+    remaining: Bytes,
+    usable: bool,
+}
+
+async fn read_target_flight(
+    dest_stream: &mut (impl tokio::io::AsyncRead + Unpin + ?Sized),
+    dest: &NetLocation,
+    authenticated: bool,
+) -> std::io::Result<TargetFlight> {
+    // Read dest response until we have enough records. Use 512-byte heuristic like XTLS/REALITY:
+    // first encrypted record > 512 bytes = combined mode, <= 512 bytes = separate mode
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut deframer = TlsDeframer::new();
+    let mut dest_records: Vec<Bytes> = Vec::new();
+    let mut buf = allocate_vec(8192).into_boxed_slice();
+    let mut dest_handshake_success = false;
+
+    'collect: loop {
+        let first_read = dest_records.is_empty();
+        match timeout_at(deadline, dest_stream.read(&mut buf)).await {
+            Ok(Ok(0)) => {
+                break;
+            }
+            Ok(Ok(n)) => {
+                deframer.feed(&buf[..n]);
+                loop {
+                    match deframer.next_record() {
+                        Ok(Some(record)) => {
+                            dest_records.push(record);
+                            if dest_records.len() > 7 {
+                                break 'collect;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            log::debug!("REALITY: Invalid target record: {e}");
+                            break 'collect;
+                        }
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                return Err(std::io::Error::other(format!(
+                    "REALITY: Error reading from dest: {}",
+                    e
+                )));
+            }
+            Err(_) => {
+                log::debug!("REALITY: Timeout reading from dest");
+                break;
+            }
+        };
+
+        // When we get the first record (ServerHello), check if dest supports TLS 1.3
+        if first_read && !dest_records.is_empty() {
+            match parse_server_hello(&dest_records[0]) {
+                Ok(parsed) => {
+                    if !parsed.is_tls13 || validate_server_key_share(&dest_records[0]).is_err() {
+                        log::log!(
+                            if authenticated {
+                                log::Level::Warn
+                            } else {
+                                log::Level::Debug
+                            },
+                            "REALITY: Dest {} has an unsupported TLS hello, forwarding transparently",
+                            dest
+                        );
+                        return Ok(TargetFlight {
+                            records: dest_records,
+                            remaining: deframer.into_remaining_data(),
+                            usable: false,
+                        });
+                    }
+                    log::debug!("REALITY: Dest confirmed TLS 1.3");
+                }
+                Err(e) => {
+                    log::log!(
+                        if authenticated {
+                            log::Level::Warn
+                        } else {
+                            log::Level::Debug
+                        },
+                        "REALITY: Failed to parse dest ServerHello: {}, forwarding transparently",
+                        e
+                    );
+                    return Ok(TargetFlight {
+                        records: dest_records,
+                        remaining: deframer.into_remaining_data(),
+                        usable: false,
+                    });
+                }
+            }
+        }
+
+        // Separate mode: first encrypted record is small, need more records
+        // Keep reading until we have 6 records (SH + CCS + 4 encrypted) or timeout
+        // Mirror an already observed seventh record; do not add a target probe or wait for one.
+        if dest_records.len() >= 6 && dest_records[2].len() <= 512 {
+            // Finish an already observed optional record across TCP reads, without
+            // waiting for a record whose header has not arrived.
+            if dest_records.len() == 6 && deframer.pending_bytes() != 0 {
+                continue;
+            }
+            log::debug!(
+                "REALITY: Separate mode detected, got {} records",
+                dest_records.len()
+            );
+            dest_handshake_success = true;
+            break;
+        } else if dest_records.len() >= 3 {
+            // Check if we have enough records using the 512-byte heuristic
+            // Records: [0]=ServerHello, [1]=CCS, [2..]=encrypted handshake
+            let first_encrypted = &dest_records[2];
+            if first_encrypted.len() > 512 {
+                // Combined mode: first encrypted record > 512 bytes contains all messages
+                log::debug!(
+                    "REALITY: Combined mode detected (first encrypted record {} bytes > 512)",
+                    first_encrypted.len()
+                );
+                dest_handshake_success = true;
+                break;
+            }
+        }
+    }
+
+    let remaining_data = deframer.into_remaining_data();
+    let usable = dest_handshake_success && remaining_data.is_empty();
+    if !usable {
+        log::warn!(
+            "REALITY: Dest handshake failed (got {} records), falling back to transparent forward",
+            dest_records.len()
+        );
+    } else {
+        log::debug!(
+            "REALITY: Read {} records from dest ({} bytes remaining)",
+            dest_records.len(),
+            remaining_data.len()
+        );
+    }
+    Ok(TargetFlight {
+        records: dest_records,
+        remaining: remaining_data,
+        usable,
+    })
 }
 
 /// Forward dest records to client and spawn bidirectional copy.

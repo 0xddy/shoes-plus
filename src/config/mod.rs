@@ -14,10 +14,14 @@
 //! - [`singbox::convert_singbox_config`]: Convert sing-box configs to shoes format
 
 mod pem;
+pub(crate) use pem::is_pem_file_path;
+#[cfg(unix)]
+mod client_visit;
 mod types;
 mod validate;
 
 pub use pem::convert_cert_paths;
+pub(crate) use pem::{pem_candidate_dependencies, pem_reload_dependencies};
 pub use types::*;
 pub use validate::{ValidatedConfigs, create_server_configs};
 

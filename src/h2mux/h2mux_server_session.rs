@@ -12,7 +12,7 @@ use http::Response;
 use log::debug;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::interval;
 
 use crate::client_proxy_selector::{ClientProxySelector, ConnectDecision};
@@ -27,6 +27,7 @@ use crate::tcp::tcp_server::run_udp_copy;
 use crate::uot::SocksPacketAddrStream;
 use crate::util::write_all;
 use crate::vless::VlessMessageStream;
+use tokio::time::{Duration, timeout};
 
 use super::MuxProtocol;
 use super::activity_tracked_stream::ActivityTrackedStream;
@@ -35,7 +36,7 @@ use super::h2mux_padding::H2MuxPaddingStream;
 use super::h2mux_protocol::{SessionRequest, StreamRequest};
 use super::h2mux_server_stream::H2MuxServerStream;
 use super::h2mux_stream::H2MuxStream;
-use super::prepend_stream::PrependStream;
+use crate::prepend_stream::PrependStream;
 
 /// HTTP/2 window and frame size configuration
 const STREAM_WINDOW_SIZE: u32 = 256 * 1024; // 256 KB per stream
@@ -53,6 +54,8 @@ const INBOUND_BUFFER: usize = 128;
 
 /// An incoming stream with its destination
 pub struct InboundStream {
+    _permit: crate::resources::BudgetPermit,
+    _local_permit: crate::resources::BudgetPermit,
     /// The multiplexed stream (wrapped with deferred status response)
     pub stream: H2MuxServerStream,
     /// Stream request with destination info
@@ -61,19 +64,22 @@ pub struct InboundStream {
 
 /// Server session that accepts multiplexed streams.
 pub struct H2MuxServerSession {
+    driver: AbortHandle,
     /// Receiver for incoming streams
     inbound_rx: mpsc::Receiver<InboundStream>,
     /// Session closed flag (shared with accept loop)
     #[allow(dead_code)]
     is_closed: Arc<AtomicBool>,
-    /// Owns the HTTP/2 connection and therefore the physical stream. Aborting it
-    /// on session drop is what makes a hard inbound stop release an idle mux rather
-    /// than merely dropping the channel used to publish new logical streams.
-    accept_task: JoinHandle<()>,
     /// Session protocol
     protocol: MuxProtocol,
     /// Padding enabled
     padding_enabled: bool,
+}
+
+impl Drop for H2MuxServerSession {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl H2MuxServerSession {
@@ -137,10 +143,11 @@ impl H2MuxServerSession {
             .initial_window_size(STREAM_WINDOW_SIZE)
             .initial_connection_window_size(CONNECTION_WINDOW_SIZE)
             .max_frame_size(MAX_FRAME_SIZE)
-            // Each stream is a spawned task and a proxied connection of its own. 1024
-            // was well past what any client opens: sing-mux leaves this to the Go
-            // library's default of 250, and NaiveProxy here settles on the same 256.
-            .max_concurrent_streams(256)
+            .max_concurrent_streams(
+                crate::resources::limits()
+                    .max_streams_per_connection
+                    .unwrap_or(u32::MAX as usize) as u32,
+            )
             .handshake(conn)
             .await
             .map_err(|e| io::Error::other(format!("H2 server handshake failed: {}", e)))?;
@@ -149,14 +156,14 @@ impl H2MuxServerSession {
 
         // Spawn acceptor task with idle timeout monitoring
         let is_closed_clone = Arc::clone(&is_closed);
-        let accept_task = tokio::spawn(async move {
+        let driver = tokio::spawn(async move {
             Self::accept_loop(connection, inbound_tx, is_closed_clone, activity).await;
         });
 
         Ok(Self {
+            driver: driver.abort_handle(),
             inbound_rx,
             is_closed,
-            accept_task,
             protocol,
             padding_enabled,
         })
@@ -178,16 +185,22 @@ impl H2MuxServerSession {
         idle_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Skip the first tick which returns immediately
         idle_timer.tick().await;
+        let mut tasks = JoinSet::new();
+        let slots = Arc::new(crate::resources::Budget::new(
+            crate::resources::limits().max_streams_per_connection,
+        ));
 
         loop {
             tokio::select! {
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
                 // Accept new streams
                 result = connection.accept() => {
                     match result {
                         Some(Ok((request, respond))) => {
                             let inbound_tx = inbound_tx.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = Self::handle_stream(request, respond, inbound_tx).await {
+                            let slots = slots.clone();
+                            tasks.spawn(async move {
+                                if let Err(e) = Self::handle_stream(request, respond, inbound_tx, slots).await {
                                     debug!("H2MuxServerSession: stream error: {}", e);
                                 }
                             });
@@ -215,12 +228,18 @@ impl H2MuxServerSession {
                         // Without this timeout, if the client keeps the TCP connection open
                         // (e.g., with keepalive PINGs), accept().await can block forever.
                         let drain_result = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
-                            while let Some(result) = connection.accept().await {
+                            loop {
+                                let result = tokio::select! {
+                                    result = connection.accept() => result,
+                                    _ = tasks.join_next(), if !tasks.is_empty() => continue,
+                                };
+                                let Some(result) = result else { break };
                                 match result {
                                     Ok((request, respond)) => {
                                         let inbound_tx = inbound_tx.clone();
-                                        tokio::spawn(async move {
-                                            if let Err(e) = Self::handle_stream(request, respond, inbound_tx).await {
+                                        let slots = slots.clone();
+                                        tasks.spawn(async move {
+                                            if let Err(e) = Self::handle_stream(request, respond, inbound_tx, slots).await {
                                                 debug!("H2MuxServerSession: stream error during drain: {}", e);
                                             }
                                         });
@@ -251,7 +270,19 @@ impl H2MuxServerSession {
         request: http::Request<h2::RecvStream>,
         mut respond: h2::server::SendResponse<Bytes>,
         inbound_tx: mpsc::Sender<InboundStream>,
+        slots: Arc<crate::resources::Budget>,
     ) -> io::Result<()> {
+        let Some(local_permit) = slots.acquire(1) else {
+            respond.send_reset(h2::Reason::REFUSED_STREAM);
+            return Ok(());
+        };
+        let permit = match crate::resources::try_stream() {
+            Some(permit) => permit,
+            None => {
+                respond.send_reset(h2::Reason::REFUSED_STREAM);
+                return Ok(());
+            }
+        };
         // Send 200 OK response
         let response = Response::builder()
             .status(http::StatusCode::OK)
@@ -268,7 +299,11 @@ impl H2MuxServerSession {
         let mut stream = H2MuxStream::new(send_stream, recv_stream);
 
         // Read stream request (destination)
-        let stream_request = StreamRequest::decode_async(&mut stream).await?;
+        let stream_request = timeout(
+            Duration::from_secs(30),
+            StreamRequest::decode_async(&mut stream),
+        )
+        .await??;
 
         debug!(
             "H2MuxServerSession: new stream to {} ({})",
@@ -280,6 +315,8 @@ impl H2MuxServerSession {
 
         // Send to inbound channel
         let inbound = InboundStream {
+            _permit: permit,
+            _local_permit: local_permit,
             stream: server_stream,
             request: stream_request,
         };
@@ -309,7 +346,7 @@ impl H2MuxServerSession {
     #[allow(dead_code)]
     pub fn close(&self) {
         self.is_closed.store(true, Ordering::Relaxed);
-        self.accept_task.abort();
+        self.driver.abort();
     }
 
     /// Get the protocol being used
@@ -323,15 +360,6 @@ impl H2MuxServerSession {
     }
 }
 
-impl Drop for H2MuxServerSession {
-    fn drop(&mut self) {
-        self.is_closed.store(true, Ordering::Relaxed);
-        self.accept_task.abort();
-    }
-}
-
-/// Run an H2MUX server session, forwarding each stream to a handler.
-#[allow(dead_code)]
 pub async fn run_h2mux_server<IO, F, Fut>(conn: IO, handler: F) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -438,12 +466,17 @@ where
         session.padding_enabled()
     );
 
-    while let Some(inbound) = session.accept().await {
+    let mut flows = JoinSet::new();
+    loop {
+        let inbound = tokio::select! {
+            inbound = session.accept() => match inbound { Some(inbound) => inbound, None => break },
+            _ = flows.join_next(), if !flows.is_empty() => continue,
+        };
         let proxy_selector = proxy_selector.clone();
         let resolver = resolver.clone();
         let removal_meter = meter.clone();
 
-        tokio::spawn(async move {
+        flows.spawn(async move {
             let work = handle_h2mux_stream(inbound, udp_enabled, proxy_selector, resolver);
             let result = if let Some(meter) = removal_meter {
                 crate::dynamic::scope_connection_until_cancelled(meter, work).await
@@ -469,6 +502,8 @@ async fn handle_h2mux_stream(
     resolver: Arc<dyn Resolver>,
 ) -> io::Result<()> {
     let InboundStream {
+        _permit,
+        _local_permit,
         mut stream,
         request,
     } = inbound;

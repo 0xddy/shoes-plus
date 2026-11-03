@@ -23,7 +23,33 @@ use crate::dns::no_addresses::no_addresses_error;
 #[allow(unused_imports)]
 pub use crate::address::{Address, NetLocation};
 
-type ResolveFuture = Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>>;
+pub type DnsExchangeFuture = Pin<Box<dyn Future<Output = std::io::Result<Vec<u8>>> + Send>>;
+
+fn dns_exchange_until(
+    future: DnsExchangeFuture,
+    deadline: tokio::time::Instant,
+) -> DnsExchangeFuture {
+    Box::pin(async move {
+        tokio::time::timeout_at(deadline, future)
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS exchange timed out")
+            })?
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct DnsSetupPending;
+
+impl std::fmt::Display for DnsSetupPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DNS exchange timed out with retained connection setup")
+    }
+}
+
+impl std::error::Error for DnsSetupPending {}
+
+pub type ResolveFuture = Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>>;
 
 const CACHING_NATIVE_RESOLVER_CACHE_CAPACITY: usize = 10_000;
 const RESOLVER_CACHE_CAPACITY: usize = 1_024;
@@ -36,6 +62,27 @@ fn bounded_lru<K: Hash + Eq, V>(capacity: usize) -> LruCache<K, V> {
 }
 
 pub trait Resolver: Send + Sync + Debug {
+    fn fake_dns_context(&self) -> Option<Arc<crate::dns::fake_ip::FakeDnsContext>> {
+        None
+    }
+
+    fn exchange(&self, _request: Vec<u8>) -> DnsExchangeFuture {
+        Box::pin(async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "resolver does not support DNS message exchange",
+            ))
+        })
+    }
+
+    /// Completes by the deadline; wrappers forward it so fallbacks can return a retained partial.
+    fn exchange_with_deadline(
+        &self,
+        request: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> DnsExchangeFuture {
+        dns_exchange_until(self.exchange(request), deadline)
+    }
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture;
 
     /// Maximum lifetime for an address result cached outside this resolver.
@@ -120,6 +167,26 @@ impl Debug for LateBoundResolver {
 }
 
 impl Resolver for LateBoundResolver {
+    fn exchange(&self, bytes: Vec<u8>) -> DnsExchangeFuture {
+        match self.target() {
+            Ok(r) => r.exchange(bytes),
+            Err(e) => Box::pin(async move { Err(e) }),
+        }
+    }
+    fn exchange_with_deadline(
+        &self,
+        bytes: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> DnsExchangeFuture {
+        match self.target() {
+            Ok(r) => r.exchange_with_deadline(bytes, deadline),
+            Err(e) => Box::pin(async move { Err(e) }),
+        }
+    }
+    fn fake_dns_context(&self) -> Option<Arc<crate::dns::fake_ip::FakeDnsContext>> {
+        self.target().ok()?.fake_dns_context()
+    }
+
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
         match self.target() {
             Ok(target) => target.resolve_location(location),
@@ -181,6 +248,24 @@ impl<T: Resolver> Debug for TimeoutResolver<T> {
 }
 
 impl<T: Resolver> Resolver for TimeoutResolver<T> {
+    fn exchange(&self, bytes: Vec<u8>) -> DnsExchangeFuture {
+        self.inner
+            .exchange_with_deadline(bytes, tokio::time::Instant::now() + self.timeout)
+    }
+    fn exchange_with_deadline(
+        &self,
+        bytes: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> DnsExchangeFuture {
+        self.inner.exchange_with_deadline(
+            bytes,
+            deadline.min(tokio::time::Instant::now() + self.timeout),
+        )
+    }
+    fn fake_dns_context(&self) -> Option<Arc<crate::dns::fake_ip::FakeDnsContext>> {
+        self.inner.fake_dns_context()
+    }
+
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
         // Fast path: if already an IP address, no resolution needed
         if location.to_socket_addr_nonblocking().is_some() {
@@ -310,6 +395,185 @@ impl Debug for RefreshingResolver {
 }
 
 impl RefreshingResolver {
+    fn execute<T: Send + 'static>(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        location: String,
+        operation: impl Fn(
+            Arc<dyn Resolver>,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<T>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<T>> + Send>> {
+        let inner = self.inner.clone();
+        let refresh_lock = self.refresh_lock.clone();
+        let factory = self.factory.clone();
+        let refresh_state = self.refresh_state.clone();
+        let policy = self.policy;
+        let description = self.description.clone();
+
+        Box::pin(async move {
+            // Refreshes after an idle period or a configured maximum instance
+            // age. The latter keeps system DNS configuration current even under
+            // continuous traffic. Double-checked locking coalesces concurrent
+            // refresh attempts.
+            let refresh_reason = {
+                let state = refresh_state.lock();
+                RefreshingResolver::scheduled_refresh_reason(&state, policy)
+            };
+            if refresh_reason.is_some() {
+                let _guard = Self::refresh_wait(deadline, refresh_lock.lock()).await?;
+                let refresh_reason = {
+                    let state = refresh_state.lock();
+                    RefreshingResolver::scheduled_refresh_reason(&state, policy)
+                };
+                if let Some(refresh_reason) = refresh_reason {
+                    match Self::refresh_wait(deadline, factory()).await? {
+                        Ok(fresh) => {
+                            let unchanged = {
+                                let current = inner.read().await;
+                                Arc::ptr_eq(&current, &fresh)
+                            };
+                            if !unchanged {
+                                *inner.write().await = fresh;
+                                log::debug!(
+                                    "RefreshingResolver ({}): rebuilt after {}",
+                                    description,
+                                    refresh_reason
+                                );
+                            } else {
+                                log::debug!(
+                                    "RefreshingResolver ({}): {} check found no resolver change",
+                                    description,
+                                    refresh_reason
+                                );
+                            }
+                            let mut state = refresh_state.lock();
+                            let now = Instant::now();
+                            state.last_activity_at = Some(now);
+                            state.last_refresh_attempt_at = now;
+                            state.last_error_refresh_attempt_at = Some(now);
+                            state.generation = state.generation.wrapping_add(1);
+                        }
+                        Err(e) => {
+                            // Rate-limit repeated scheduled rebuild failures to
+                            // the configured idle/age interval instead of trying
+                            // to re-read system state on every lookup.
+                            let now = Instant::now();
+                            let mut state = refresh_state.lock();
+                            state.last_activity_at = Some(now);
+                            state.last_refresh_attempt_at = now;
+                            state.last_error_refresh_attempt_at = Some(now);
+                            log::warn!(
+                                "RefreshingResolver ({}): scheduled refresh failed: {}",
+                                description,
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+
+            let current_generation = refresh_state.lock().generation;
+            let current = inner.read().await.clone();
+            let mut result = operation(current.clone()).await;
+            let retried_setup = policy.retry_once_after_refresh
+                && result.as_ref().is_err_and(dns_setup_pending)
+                && deadline.is_none_or(|d| tokio::time::Instant::now() < d);
+            if retried_setup {
+                result = operation(current).await;
+            }
+            match result {
+                Ok(addrs) => {
+                    refresh_state.lock().last_activity_at = Some(Instant::now());
+                    Ok(addrs)
+                }
+                Err(err)
+                    if !retried_setup
+                        && policy.retry_once_after_refresh
+                        && !dns_setup_pending(&err)
+                        && RefreshingResolver::should_refresh_for_error(&err) =>
+                {
+                    let _guard = Self::refresh_wait(deadline, refresh_lock.lock()).await?;
+                    if refresh_state.lock().generation != current_generation {
+                        let current = inner.read().await.clone();
+                        let addrs = operation(current).await?;
+                        refresh_state.lock().last_activity_at = Some(Instant::now());
+                        return Ok(addrs);
+                    }
+                    let error_refresh_is_rate_limited = {
+                        let state = refresh_state.lock();
+                        RefreshingResolver::error_refresh_is_rate_limited(&state, policy)
+                    };
+                    if error_refresh_is_rate_limited {
+                        return Err(err);
+                    }
+                    match Self::refresh_wait(deadline, factory()).await? {
+                        Ok(fresh) => {
+                            let unchanged = {
+                                let current = inner.read().await;
+                                Arc::ptr_eq(&current, &fresh)
+                            };
+                            if !unchanged {
+                                *inner.write().await = fresh.clone();
+                                log::debug!(
+                                    "RefreshingResolver ({}): rebuilt on {} error for {}",
+                                    description,
+                                    err.kind(),
+                                    location
+                                );
+                            } else {
+                                log::debug!(
+                                    "RefreshingResolver ({}): {} error check for {} found no resolver change",
+                                    description,
+                                    err.kind(),
+                                    location
+                                );
+                            }
+                            {
+                                let mut state = refresh_state.lock();
+                                let now = Instant::now();
+                                state.last_refresh_attempt_at = now;
+                                state.last_error_refresh_attempt_at = Some(now);
+                                state.generation = state.generation.wrapping_add(1);
+                            }
+                            let addrs = operation(fresh).await?;
+                            refresh_state.lock().last_activity_at = Some(Instant::now());
+                            Ok(addrs)
+                        }
+                        Err(factory_err) => {
+                            let now = Instant::now();
+                            let mut state = refresh_state.lock();
+                            state.last_refresh_attempt_at = now;
+                            state.last_error_refresh_attempt_at = Some(now);
+                            log::warn!(
+                                "RefreshingResolver ({}): error-refresh factory failed: {}",
+                                description,
+                                factory_err
+                            );
+                            Err(err)
+                        }
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        })
+    }
+    async fn refresh_wait<T>(
+        deadline: Option<tokio::time::Instant>,
+        future: impl Future<Output = T>,
+    ) -> std::io::Result<T> {
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, future)
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS exchange timed out")
+                }),
+            None => Ok(future.await),
+        }
+    }
+
     pub async fn new(
         factory: ResolverFactory,
         policy: RefreshPolicy,
@@ -369,149 +633,23 @@ impl Resolver for RefreshingResolver {
         }
 
         let location = location.clone();
-        let inner = self.inner.clone();
-        let refresh_lock = self.refresh_lock.clone();
-        let factory = self.factory.clone();
-        let refresh_state = self.refresh_state.clone();
-        let policy = self.policy;
-        let description = self.description.clone();
+        self.execute(None, location.to_string(), move |resolver| {
+            resolver.resolve_location(&location)
+        })
+    }
 
-        Box::pin(async move {
-            // Refreshes after an idle period or a configured maximum instance
-            // age. The latter keeps system DNS configuration current even under
-            // continuous traffic. Double-checked locking coalesces concurrent
-            // refresh attempts.
-            let refresh_reason = {
-                let state = refresh_state.lock();
-                RefreshingResolver::scheduled_refresh_reason(&state, policy)
-            };
-            if refresh_reason.is_some() {
-                let _guard = refresh_lock.lock().await;
-                let refresh_reason = {
-                    let state = refresh_state.lock();
-                    RefreshingResolver::scheduled_refresh_reason(&state, policy)
-                };
-                if let Some(refresh_reason) = refresh_reason {
-                    match factory().await {
-                        Ok(fresh) => {
-                            let unchanged = {
-                                let current = inner.read().await;
-                                Arc::ptr_eq(&current, &fresh)
-                            };
-                            if !unchanged {
-                                *inner.write().await = fresh;
-                                log::debug!(
-                                    "RefreshingResolver ({}): rebuilt after {}",
-                                    description,
-                                    refresh_reason
-                                );
-                            } else {
-                                log::debug!(
-                                    "RefreshingResolver ({}): {} check found no resolver change",
-                                    description,
-                                    refresh_reason
-                                );
-                            }
-                            let mut state = refresh_state.lock();
-                            let now = Instant::now();
-                            state.last_activity_at = Some(now);
-                            state.last_refresh_attempt_at = now;
-                            state.last_error_refresh_attempt_at = Some(now);
-                            state.generation = state.generation.wrapping_add(1);
-                        }
-                        Err(e) => {
-                            // Rate-limit repeated scheduled rebuild failures to
-                            // the configured idle/age interval instead of trying
-                            // to re-read system state on every lookup.
-                            let now = Instant::now();
-                            let mut state = refresh_state.lock();
-                            state.last_activity_at = Some(now);
-                            state.last_refresh_attempt_at = now;
-                            state.last_error_refresh_attempt_at = Some(now);
-                            log::warn!(
-                                "RefreshingResolver ({}): scheduled refresh failed: {}",
-                                description,
-                                e
-                            );
-                        }
-                    }
-                }
-            }
-
-            let current_generation = refresh_state.lock().generation;
-            let current = inner.read().await.clone();
-            match current.resolve_location(&location).await {
-                Ok(addrs) => {
-                    refresh_state.lock().last_activity_at = Some(Instant::now());
-                    Ok(addrs)
-                }
-                Err(err)
-                    if policy.retry_once_after_refresh
-                        && RefreshingResolver::should_refresh_for_error(&err) =>
-                {
-                    let _guard = refresh_lock.lock().await;
-                    if refresh_state.lock().generation != current_generation {
-                        let current = inner.read().await.clone();
-                        let addrs = current.resolve_location(&location).await?;
-                        refresh_state.lock().last_activity_at = Some(Instant::now());
-                        return Ok(addrs);
-                    }
-                    let error_refresh_is_rate_limited = {
-                        let state = refresh_state.lock();
-                        RefreshingResolver::error_refresh_is_rate_limited(&state, policy)
-                    };
-                    if error_refresh_is_rate_limited {
-                        return Err(err);
-                    }
-                    match factory().await {
-                        Ok(fresh) => {
-                            let unchanged = {
-                                let current = inner.read().await;
-                                Arc::ptr_eq(&current, &fresh)
-                            };
-                            if !unchanged {
-                                *inner.write().await = fresh.clone();
-                                log::debug!(
-                                    "RefreshingResolver ({}): rebuilt on {} error for {}",
-                                    description,
-                                    err.kind(),
-                                    location
-                                );
-                            } else {
-                                log::debug!(
-                                    "RefreshingResolver ({}): {} error check for {} found no resolver change",
-                                    description,
-                                    err.kind(),
-                                    location
-                                );
-                            }
-                            {
-                                let mut state = refresh_state.lock();
-                                let now = Instant::now();
-                                state.last_refresh_attempt_at = now;
-                                state.last_error_refresh_attempt_at = Some(now);
-                                state.generation = state.generation.wrapping_add(1);
-                            }
-                            let addrs = fresh.resolve_location(&location).await?;
-                            refresh_state.lock().last_activity_at = Some(Instant::now());
-                            Ok(addrs)
-                        }
-                        Err(factory_err) => {
-                            let now = Instant::now();
-                            let mut state = refresh_state.lock();
-                            state.last_refresh_attempt_at = now;
-                            state.last_error_refresh_attempt_at = Some(now);
-                            log::warn!(
-                                "RefreshingResolver ({}): error-refresh factory failed: {}",
-                                description,
-                                factory_err
-                            );
-                            Err(err)
-                        }
-                    }
-                }
-                Err(err) => Err(err),
-            }
+    fn exchange(&self, request: Vec<u8>) -> DnsExchangeFuture {
+        self.execute(None, "DNS packet".into(), move |resolver| {
+            resolver.exchange(request.clone())
+        })
+    }
+    fn exchange_with_deadline(
+        &self,
+        request: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> DnsExchangeFuture {
+        self.execute(Some(deadline), "DNS packet".into(), move |resolver| {
+            resolver.exchange_with_deadline(request.clone(), deadline)
         })
     }
 
@@ -1456,4 +1594,10 @@ mod tests {
         let result = resolver.resolve_location(&loc).await.unwrap();
         assert_eq!(result[0], "1.2.3.4:80".parse::<SocketAddr>().unwrap());
     }
+}
+
+pub(crate) fn dns_setup_pending(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<DnsSetupPending>())
 }

@@ -89,6 +89,7 @@ tokio::task_local! {
 /// live connections falls only once both are gone -- which matters for handlers
 /// that hand the stream to a spawned task and return.
 pub struct ConnContext {
+    _global_connection: Option<crate::resources::ConnectionPermit>,
     /// Bytes seen before the user was known. Emptied into the user by [`bind`],
     /// and discarded if authentication never succeeds.
     ///
@@ -142,7 +143,7 @@ impl std::fmt::Debug for ConnContext {
 
 impl ConnContext {
     pub fn new() -> Arc<Self> {
-        Self::with_cancellation(CancellationToken::new())
+        Self::with_cancellation(CancellationToken::new(), None)
     }
 
     /// Create a connection context under an inbound's hard-removal tree.
@@ -150,11 +151,24 @@ impl ConnContext {
     /// Cancelling this child for user revocation does not affect sibling
     /// connections, while cancelling `parent` terminates every child connection.
     pub(crate) fn new_child(parent: &CancellationToken) -> Arc<Self> {
-        Self::with_cancellation(parent.child_token())
+        Self::with_cancellation(parent.child_token(), None)
     }
 
-    fn with_cancellation(cancellation: CancellationToken) -> Arc<Self> {
+    pub(crate) fn for_accepted(
+        parent: &CancellationToken,
+        ip: Option<std::net::IpAddr>,
+    ) -> std::io::Result<Arc<Self>> {
+        let permit =
+            crate::resources::try_connection(ip).ok_or_else(crate::resources::exhausted)?;
+        Ok(Self::with_cancellation(parent.child_token(), Some(permit)))
+    }
+
+    fn with_cancellation(
+        cancellation: CancellationToken,
+        permit: Option<crate::resources::ConnectionPermit>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            _global_connection: permit,
             pending_tx: AtomicU64::new(0),
             pending_rx: AtomicU64::new(0),
             binding: Mutex::new(()),
@@ -388,6 +402,10 @@ impl ConnContext {
     /// the user's revocation set, and a bind racing with removal cancels it at once.
     pub async fn cancelled(&self) {
         self.cancellation.cancelled().await;
+    }
+
+    pub(crate) fn child(&self) -> Arc<Self> {
+        Self::new_child(&self.cancellation)
     }
 
     fn cancellation_token(&self) -> CancellationToken {
@@ -801,7 +819,11 @@ impl<T: AsyncPing + Unpin> AsyncPing for TrafficMeterStream<T> {
     }
 }
 
-impl<T: AsyncStream> AsyncStream for TrafficMeterStream<T> {}
+impl<T: AsyncStream> AsyncStream for TrafficMeterStream<T> {
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.inner.peer_addr()
+    }
+}
 
 #[cfg(test)]
 mod tests {

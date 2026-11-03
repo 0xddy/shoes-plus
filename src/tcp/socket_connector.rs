@@ -31,6 +31,17 @@ use crate::resolver::Resolver;
 /// with optional dialer socket settings.
 #[async_trait]
 pub trait SocketConnector: Send + Sync + Debug {
+    async fn open_quic_carrier(
+        &self,
+        _: &Arc<dyn Resolver>,
+        _: &ResolvedLocation,
+    ) -> std::io::Result<super::carrier_dialer::QuicCarrier> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "HTTP/3 requires a QUIC socket connector",
+        ))
+    }
+
     /// Create a TCP/QUIC connection to the given address.
     ///
     /// # Arguments

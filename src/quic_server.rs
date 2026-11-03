@@ -25,8 +25,6 @@ use crate::dynamic::{
 use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
-use crate::rustls_config_util::create_server_config;
-use crate::socket_util::new_socket2_udp_socket;
 use crate::tcp::handshake_gate::{
     DEFERRED_AUTHENTICATION_TIMEOUT, HandshakeGate, HandshakePermit, MAX_ACTIVE_FALLBACKS,
     MAX_ACTIVE_FALLBACKS_PER_SOURCE, MAX_PENDING_HANDSHAKES, MAX_PENDING_PER_SOURCE,
@@ -275,10 +273,11 @@ pub(crate) fn prepare_endpoint_batch<T>(
 
 async fn start_quic_server(
     bind_address: SocketAddr,
-    quic_server_config: Arc<quinn::crypto::rustls::QuicServerConfig>,
+    quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
     // No resolver: this loop takes it from the slot, with the handler, so a
     // connection cannot mix one generation's rules with another's DNS.
     handler_slot: Arc<HandlerSlot>,
+    http3: bool,
     num_endpoints: usize,
     metered: bool,
     cancel: CancellationToken,
@@ -297,20 +296,28 @@ async fn start_quic_server(
         let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config.clone());
         // A peer cannot create more simultaneous bidi streams on one connection than
         // one source is allowed to hold in the listener-wide stream-handshake gate.
-        // Generic QUIC has no use for peer-opened unidirectional streams.
+        // HTTP/3 also needs peer control and QPACK streams.
         Arc::get_mut(&mut server_config.transport)
             .unwrap()
             .max_concurrent_bidi_streams((MAX_PENDING_PER_SOURCE as u32).into())
-            .max_concurrent_uni_streams(0_u8.into());
+            .max_concurrent_uni_streams(if http3 { 16_u8 } else { 0_u8 }.into());
 
         // Only ask for SO_REUSEPORT when there is actually a second endpoint to share
         // the port with; a single endpoint does not need it, and platforms that lack
         // it panic rather than fail.
-        let socket2_socket = new_socket2_udp_socket(
+        if crate::resources::configured().is_some() {
+            crate::resources::configure_quic(
+                &mut server_config,
+                MAX_PENDING_PER_SOURCE as u32,
+                if http3 { 16 } else { 0 },
+            );
+        }
+        let socket2_socket = crate::socket_util::new_socket2_udp_socket_with_buffer_size(
             bind_address.is_ipv6(),
             None,
             Some(bind_address),
             num_endpoints > 1,
+            crate::resources::configured().map(|l| l.quic_socket_buffer),
         )?;
 
         quinn::Endpoint::new(
@@ -329,6 +336,8 @@ async fn start_quic_server(
         let fallback_gate = fallback_gate.clone();
         let cancel = cancel.clone();
         let connection_cancel = connection_cancel.clone();
+        let limits = crate::resources::limits();
+        let quic_allowance = limits.quic_receive_window + limits.quic_send_window + (512 << 10);
         let join_handle = tokio::spawn(async move {
             loop {
                 let conn = tokio::select! {
@@ -345,6 +354,16 @@ async fn start_quic_server(
                     continue;
                 };
                 let remote_ip = conn.remote_address().ip();
+                let Some(global_connection) = crate::resources::try_connection(Some(remote_ip))
+                else {
+                    conn.refuse();
+                    continue;
+                };
+                let Some(memory) = crate::resources::try_quic_memory(quic_allowance) else {
+                    conn.refuse();
+                    continue;
+                };
+
                 let Some(connection_permit) = connection_gate.enter(Some(remote_ip)) else {
                     debug!(
                         "refusing QUIC peer {remote_ip}: the listener is at its connection limit"
@@ -362,6 +381,24 @@ async fn start_quic_server(
                 let handler_slot = handler_slot.clone();
                 let stream_connection_cancel = connection_cancel.clone();
                 tokio::spawn(async move {
+                    let _global = (global_connection, memory);
+                    if http3 {
+                        let _permit = connection_permit;
+                        let (service, _) = handler_slot.load();
+                        let ctx = ConnContext::new_child(&stream_connection_cancel);
+                        let result = scope_connection_until_cancelled(ctx, async {
+                            let connection = tokio::time::timeout_at(pre_auth_deadline, conn)
+                                .await
+                                .map_err(std::io::Error::other)?
+                                .map_err(std::io::Error::other)?;
+                            service.serve_http3(connection).await
+                        })
+                        .await;
+                        if let Err(error) = result {
+                            debug!("XHTTP HTTP/3 carrier ended: {error}");
+                        }
+                        return;
+                    }
                     if let Err(e) = process_connection(
                         handler_slot,
                         conn,
@@ -945,6 +982,9 @@ pub(crate) async fn start_quic_servers_with_resolved_bind(
     };
 
     let ServerQuicConfig {
+        key_exchange_groups,
+        certificate_source: _,
+        certificate_binding,
         cert,
         key,
         client_ca_certs,
@@ -962,19 +1002,31 @@ pub(crate) async fn start_quic_servers_with_resolved_bind(
         processed_ca_certs.push(cert.as_bytes().to_vec());
     }
 
-    let server_config = Arc::new(create_server_config(
-        &cert_bytes,
-        &key_bytes,
-        processed_ca_certs,
-        &alpn_protocols.into_vec(),
-        &client_fingerprints.into_vec(),
-    ));
+    let http3 = matches!(protocol, ServerProxyConfig::Xhttp(_));
+    let alpn_protocols = if http3 && alpn_protocols.is_unspecified() {
+        vec!["h3".into()]
+    } else {
+        alpn_protocols.into_vec()
+    };
+    if http3 && alpn_protocols != ["h3"] {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "XHTTP QUIC requires ALPN h3",
+        ));
+    }
+    let server_config = Arc::new(
+        crate::rustls_config_util::try_create_server_config_with_source(
+            &cert_bytes,
+            &key_bytes,
+            processed_ca_certs,
+            &alpn_protocols,
+            &client_fingerprints.into_vec(),
+            &key_exchange_groups,
+            certificate_binding.as_ref(),
+        )?,
+    );
 
-    let quic_server_config: quinn::crypto::rustls::QuicServerConfig = server_config
-        .try_into()
-        .map_err(|e| std::io::Error::other(format!("invalid QUIC server config: {e}")))?;
-
-    let quic_server_config = Arc::new(quic_server_config);
+    let quic_server_config = crate::certificates::quic_config(server_config, certificate_binding)?;
 
     let client_proxy_selector = Arc::new(create_tcp_client_proxy_selector_with_sniff_policy(
         rules.clone(),
@@ -1121,6 +1173,7 @@ pub(crate) async fn start_quic_servers_with_resolved_bind(
                     bind_address,
                     quic_server_config.clone(),
                     handler_slot,
+                    http3,
                     num_endpoints,
                     metered,
                     cancel.clone(),

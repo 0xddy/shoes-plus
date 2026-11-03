@@ -1,3 +1,4 @@
+pub mod carrier_dialer;
 pub mod chain_builder;
 pub mod handshake_gate;
 pub(crate) mod inbound_replay;

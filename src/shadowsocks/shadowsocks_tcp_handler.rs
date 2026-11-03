@@ -86,6 +86,11 @@ pub struct ShadowsocksTcpHandler {
 
 impl ShadowsocksTcpHandler {
     /// Create a new handler for server use (with proxy_selector for routing)
+    pub(crate) fn with_salt_filter(mut self, filter: ShadowsocksSaltFilter) -> Self {
+        self.salt_checker = Some(filter);
+        self
+    }
+
     pub fn new_server(
         cipher: ShadowsocksCipher,
         password: &str,
@@ -101,7 +106,7 @@ impl ShadowsocksTcpHandler {
             cipher,
             key,
             aead2022: false,
-            salt_checker: None,
+            salt_checker: Some(new_shadowsocks_salt_filter()),
             udp_mode: if udp_enabled {
                 ShadowsocksUdpMode::Uot
             } else {
@@ -130,7 +135,7 @@ impl ShadowsocksTcpHandler {
             cipher,
             key,
             aead2022: false,
-            salt_checker: None,
+            salt_checker: Some(new_shadowsocks_salt_filter()),
             udp_mode,
             udp_codec_config,
             proxy_selector: None,

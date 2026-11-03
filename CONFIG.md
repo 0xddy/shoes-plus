@@ -144,7 +144,30 @@ protocol:
 
 **Note:** VMess AEAD mode is always enabled. The legacy `force_aead` field is deprecated and non-AEAD mode is no longer supported.
 
+### XHTTP
+
+XHTTP wraps an inner protocol such as VLESS. Set the same path and compatible modes on the client and server. The modes are `stream-one`, `stream-up`, `packet-up`, and `auto`. Use `http_version: h1` or `h2` over TCP, or `h3` on a QUIC listener with a certificate and key.
+
+```yaml
+- address: 127.0.0.1:8080
+  protocol:
+    type: xhttp
+    path: /rpc
+    http_version: h2
+    mode: stream-one
+    protocol:
+      type: vless
+      user_id: b85798ef-e9dc-46a4-9a87-8da4499d36d0
+```
+
+A client chain uses the same nested protocol under its proxy address. For REALITY, put XHTTP inside the REALITY target, use H2 and leave Vision disabled. For QUIC, place XHTTP at the top level and select ALPN `h3`.
+
 ### VLESS
+
+Use `generate-vless-encryption` to generate a client `encryption` setting and the matching server `decryption` setting. For example, `shoes generate-vless-encryption --auth mlkem768 --mode native --rtt 0rtt` generates a resumable configuration. Both fields default to disabled. Set `vision: true` on the VLESS protocol when using native encryption with Vision. Leave Vision disabled on any enclosing TLS or REALITY layer. Each encrypted connection still authenticates its VLESS user.
+
+REALITY optionally accepts `mldsa65_seed` on a server target and `mldsa65_verify` on a client. Generate the pair with `shoes generate-reality-mldsa65-keypair`.
+
 ```yaml
 protocol:
   type: vless
@@ -380,13 +403,55 @@ protocol:
   type: direct
 ```
 
-### HTTP
+### HTTP CONNECT
+
+The HTTP and mixed listeners recognize both HTTP/1.1 and HTTP/2 CONNECT. Set
+`http_version` on the HTTP client to select the upstream protocol. The default
+is `h1`. TLS-wrapped `h2` clients negotiate the `h2` ALPN.
+
 ```yaml
 protocol:
   type: http
-  username: string?
-  password: string?
+  http_version: h2
+  username: example
+  password: example
 ```
+
+### WireGuard
+
+Unix supports WireGuard listeners and first-hop outbounds using a userspace IP
+stack. Each peer has a base64 Curve25519 public key and its own source prefixes.
+Keys and allowed IP ranges must be unique across peers. A managed listener
+reads peers from its injected user registry. A static listener reads `peers`.
+
+```yaml
+- address: "0.0.0.0:51820"
+  transport: udp
+  protocol:
+    type: wireguard
+    private_key: "<base64 server private key>"
+    addresses: ["10.0.0.1/24"]
+    peers:
+      - public_key: "<base64 client public key>"
+        allowed_ips: ["10.0.0.2/32"]
+```
+
+Use this client as the first member of a `client_chain`. The peer endpoint is
+the outer `address`. `addresses` contains the local tunnel addresses and
+`allowed_ips` controls which destinations can be dialed through the peer.
+
+```yaml
+address: "vpn.example.com:51820"
+protocol:
+  type: wireguard
+  private_key: "<base64 client private key>"
+  public_key: "<base64 server public key>"
+  addresses: ["10.0.0.2/32"]
+  allowed_ips: ["0.0.0.0/0"]
+  persistent_keepalive: 25
+```
+
+An outbound can set `peer_client_chain` to a UDP-capable client chain to transport encrypted WireGuard packets. In node-agent-rs outbound configuration, `detour` selects this chain by tag.
 
 ### SOCKS5
 ```yaml
@@ -679,6 +744,17 @@ rules:
 ```
 
 ## Named PEMs
+
+Standalone TLS and QUIC listeners rotate file-backed identities for new handshakes. To share an identity between listeners, declare a source and set `certificate_source: public` on the TLS target or QUIC settings.
+
+```yaml
+- certificate_source: public
+  type: files
+  cert: /etc/shoes/public.crt
+  key: /etc/shoes/private.key
+```
+
+An ACME source accepts `domains`, `directory_url`, `state_dir`, and a `challenge` of type `http01` (with `listen` addresses) or `tls_alpn01` (on the public TLS listener). Set `terms_of_service` to the exact terms URL accepted for the selected CA. A failed file rotation keeps the last valid identity until it expires.
 
 Define certificates once and reference throughout configuration.
 

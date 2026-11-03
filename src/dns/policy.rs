@@ -33,6 +33,15 @@ use crate::routing::predicate::{
 /// state before the replacement policy graph is built.
 #[derive(Debug)]
 pub struct PolicyStateRegistry {
+    fake_pools: Mutex<
+        HashMap<
+            String,
+            (
+                super::fake_ip::FakeIpOptions,
+                std::sync::Weak<super::fake_ip::FakeIpPool>,
+            ),
+        >,
+    >,
     reject_flood: Mutex<HashMap<PolicyRuleStateIdentity, Arc<RejectFloodState>>>,
     /// The Arc itself is generation-scoped. Old resolver graphs retain their
     /// old cache exactly like a retiring Go Box retains its Client/LRU, while
@@ -44,6 +53,7 @@ pub struct PolicyStateRegistry {
 impl Default for PolicyStateRegistry {
     fn default() -> Self {
         Self {
+            fake_pools: Mutex::new(HashMap::new()),
             reject_flood: Mutex::new(HashMap::new()),
             query_cache: Mutex::new(Arc::new(DnsQueryCache::default())),
             generation: AtomicU64::new(0),
@@ -67,6 +77,27 @@ struct RejectFloodState {
 }
 
 impl PolicyStateRegistry {
+    pub(crate) fn fake_pool(
+        &self,
+        name: &str,
+        options: &super::fake_ip::FakeIpOptions,
+    ) -> io::Result<Arc<super::fake_ip::FakeIpPool>> {
+        let mut pools = self.fake_pools.lock();
+        pools.retain(|_, (_, pool)| pool.strong_count() != 0);
+        if let Some((old, weak)) = pools.get(name)
+            && let Some(pool) = weak.upgrade()
+            && old.ipv4_range == options.ipv4_range
+            && old.ipv6_range == options.ipv6_range
+            && old.max_entries == options.max_entries
+            && pool.state_file_matches(options.state_file.as_deref())?
+        {
+            return Ok(pool);
+        }
+        let pool = Arc::new(super::fake_ip::FakeIpPool::new_scoped(options, name)?);
+        pools.insert(name.to_string(), (options.clone(), Arc::downgrade(&pool)));
+        Ok(pool)
+    }
+
     pub(crate) fn query_cache(&self) -> Arc<DnsQueryCache> {
         self.query_cache.lock().clone()
     }
@@ -141,6 +172,33 @@ pub enum DnsRcode {
 }
 
 impl DnsRcode {
+    fn wire_code(self) -> hickory_resolver::proto::op::ResponseCode {
+        use DnsRcode::*;
+        let code: u16 = match self {
+            NoError => 0,
+            FormErr => 1,
+            ServFail => 2,
+            NxDomain => 3,
+            NotImp => 4,
+            Refused => 5,
+            YxDomain => 6,
+            YxRrset => 7,
+            NxRrset => 8,
+            NotAuth => 9,
+            NotZone => 10,
+            DsoTypeNi => 11,
+            BadSig => 16,
+            BadKey => 17,
+            BadTime => 18,
+            BadMode => 19,
+            BadName => 20,
+            BadAlg => 21,
+            BadTrunc => 22,
+            BadCookie => 23,
+        };
+        code.into()
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             // An omitted field deserializes to the empty string and means the
@@ -619,6 +677,78 @@ impl PolicyResolver {
 }
 
 impl Resolver for PolicyResolver {
+    fn exchange(&self, request: Vec<u8>) -> crate::resolver::DnsExchangeFuture {
+        self.exchange_with_deadline(
+            request,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        )
+    }
+    fn exchange_with_deadline(
+        &self,
+        request: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> crate::resolver::DnsExchangeFuture {
+        use hickory_resolver::proto::{
+            op::ResponseCode,
+            rr::{RData, Record, RecordType, rdata},
+        };
+        let message = match super::message::decode(&request) {
+            Ok(message) if message.queries.len() == 1 => message,
+            _ => {
+                return Box::pin(async {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "expected one DNS question",
+                    ))
+                });
+            }
+        };
+        let q = &message.queries[0];
+        let host = normalize_hostname(&q.name.to_string());
+        let location = NetLocation::new(crate::address::Address::Hostname(host.clone()), 0);
+        let selected = self
+            .rules
+            .iter()
+            .find(|rule| rule.matches(&host, &location));
+        let action = selected.map_or_else(
+            || PolicyAction::Route(self.final_resolver.clone()),
+            |rule| rule.selected_action(),
+        );
+        let deadline = selected
+            .and_then(|rule| rule.timeout)
+            .map_or(deadline, |limit| {
+                deadline.min(tokio::time::Instant::now() + limit)
+            });
+        Box::pin(async move {
+            let (rcode, addrs) = match action {
+                PolicyAction::Route(r) => return r.exchange_with_deadline(request, deadline).await,
+                PolicyAction::Reject(DnsRejectMethod::Drop) => {
+                    tokio::time::sleep_until(deadline).await;
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                PolicyAction::Reject(DnsRejectMethod::Default) => {
+                    (ResponseCode::Refused, Vec::new())
+                }
+                PolicyAction::Predefined(response) => {
+                    (response.rcode.wire_code(), response.addresses)
+                }
+            };
+            let mut answer = super::fake_ip::response(&message, rcode);
+            let q = &message.queries[0];
+            if rcode == ResponseCode::NoError {
+                for addr in addrs {
+                    let data = match (q.query_type, addr) {
+                        (RecordType::A, IpAddr::V4(ip)) => RData::A(rdata::A(ip)),
+                        (RecordType::AAAA, IpAddr::V6(ip)) => RData::AAAA(rdata::AAAA(ip)),
+                        _ => continue,
+                    };
+                    answer.add_answer(Record::from_rdata(q.name.clone(), 0, data));
+                }
+            }
+            answer.to_vec().map_err(io::Error::other)
+        })
+    }
+
     fn resolve_location(
         &self,
         location: &NetLocation,

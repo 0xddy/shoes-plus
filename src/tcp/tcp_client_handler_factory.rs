@@ -45,23 +45,28 @@ pub fn create_tcp_client_handler(
     resolver: Arc<dyn Resolver>,
 ) -> Box<dyn TcpClientHandler> {
     match client_proxy_config {
-        ClientProxyConfig::Direct => {
+        ClientProxyConfig::Xhttp(_) => unreachable!("XHTTP is constructed with its carrier dialer"),
+        ClientProxyConfig::Wireguard(_) | ClientProxyConfig::Direct => {
             panic!("Tried to create a direct tcp client handler");
         }
         ClientProxyConfig::Http {
             username,
             password,
             resolve_hostname,
+            http_version,
         } => {
             let http_resolver = if resolve_hostname {
                 Some(resolver.clone())
             } else {
                 None
             };
-            Box::new(HttpTcpClientHandler::new(
-                create_auth_credentials(username, password),
-                http_resolver,
-            ))
+            Box::new(
+                HttpTcpClientHandler::new(
+                    create_auth_credentials(username, password),
+                    http_resolver,
+                )
+                .with_version(http_version),
+            )
         }
         ClientProxyConfig::Socks { username, password } => Box::new(SocksTcpClientHandler::new(
             create_auth_credentials(username, password),
@@ -98,15 +103,24 @@ pub fn create_tcp_client_handler(
         }
         ClientProxyConfig::Vless {
             user_id,
+            encryption,
+            vision,
             udp_enabled,
             packet_encoding,
             h2mux,
+            ..
         } => {
-            let handler: Box<dyn TcpClientHandler> = Box::new(VlessTcpClientHandler::new(
-                &user_id,
-                udp_enabled,
-                packet_encoding,
-            ));
+            let handler: Box<dyn TcpClientHandler> = Box::new(
+                VlessTcpClientHandler::new(&user_id, udp_enabled, packet_encoding).with_encryption(
+                    (!encryption.is_disabled()).then(|| {
+                        Arc::new(
+                            crate::vless::encryption::ClientEncryption::new(encryption.as_str())
+                                .expect("validated VLESS encryption"),
+                        )
+                    }),
+                    vision,
+                ),
+            );
             if let Some(h2mux_config) = h2mux {
                 Box::new(H2MuxClientHandler::new(
                     Arc::from(handler),
@@ -139,6 +153,7 @@ pub fn create_tcp_client_handler(
         }
         ClientProxyConfig::Tls(tls_client_config) => {
             let TlsClientConfig {
+                key_exchange_groups,
                 verify,
                 use_native_roots,
                 server_fingerprints,
@@ -171,15 +186,30 @@ pub fn create_tcp_client_handler(
                 (key_bytes, cert_bytes)
             });
 
-            let client_config = Arc::new(create_client_config(
-                verify,
-                server_fingerprints.into_vec(),
-                alpn_protocols.into_vec(),
-                sni_hostname.is_some(),
-                key_and_cert_bytes,
-                false, // tls13_only
-                use_native_roots,
-            ));
+            let client_config = Arc::new(
+                crate::rustls_config_util::try_client_config_with_groups(
+                    verify,
+                    server_fingerprints.into_vec(),
+                    if matches!(
+                        &*protocol,
+                        ClientProxyConfig::Http {
+                            http_version: crate::config::HttpVersion::H2,
+                            ..
+                        }
+                    ) && alpn_protocols.is_unspecified()
+                    {
+                        vec!["h2".to_string()]
+                    } else {
+                        alpn_protocols.into_vec()
+                    },
+                    sni_hostname.is_some(),
+                    key_and_cert_bytes,
+                    false, // tls13_only
+                    use_native_roots,
+                    &key_exchange_groups,
+                )
+                .expect("validated TLS client config"),
+            );
 
             let server_name = match sni_hostname {
                 Some(s) => rustls::pki_types::ServerName::try_from(s).unwrap(),
@@ -194,6 +224,7 @@ pub fn create_tcp_client_handler(
                     udp_enabled,
                     packet_encoding,
                     h2mux: _, // h2mux not supported with vision
+                    ..
                 } = protocol.as_ref()
                 else {
                     // Validated when loading config
@@ -223,12 +254,18 @@ pub fn create_tcp_client_handler(
         }
         ClientProxyConfig::Reality {
             public_key,
+            mldsa65_verify,
             short_id,
             sni_hostname,
             cipher_suites,
             vision,
             protocol,
         } => {
+            let mldsa65_verify = mldsa65_verify
+                .as_deref()
+                .map(crate::reality::decode_mldsa65_verify)
+                .transpose()
+                .expect("validated REALITY verify key");
             // Decode public key from base64url
             let public_key_bytes =
                 crate::reality::decode_public_key(&public_key).expect("Invalid REALITY public key");
@@ -256,6 +293,7 @@ pub fn create_tcp_client_handler(
                     udp_enabled,
                     packet_encoding,
                     h2mux: _, // h2mux not supported with vision
+                    ..
                 } = protocol.as_ref()
                 else {
                     unreachable!("Vision requires VLESS (should be validated during config load)")
@@ -272,17 +310,21 @@ pub fn create_tcp_client_handler(
                         user_id_bytes,
                         *udp_enabled,
                         *packet_encoding,
-                    ),
+                    )
+                    .with_mldsa65_verify(mldsa65_verify),
                 )
             } else {
                 let inner_handler = create_tcp_client_handler(*protocol, None, resolver.clone());
-                Box::new(crate::reality_client_handler::RealityClientHandler::new(
-                    public_key_bytes,
-                    short_id_bytes,
-                    server_name,
-                    cipher_suites,
-                    inner_handler,
-                ))
+                Box::new(
+                    crate::reality_client_handler::RealityClientHandler::new(
+                        public_key_bytes,
+                        short_id_bytes,
+                        server_name,
+                        cipher_suites,
+                        inner_handler,
+                    )
+                    .with_mldsa65_verify(mldsa65_verify),
+                )
             }
         }
         ClientProxyConfig::ShadowTls {

@@ -340,6 +340,8 @@ fn is_zero_u64(value: &u64) -> bool {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsConfigGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fake_ip: Option<crate::dns::fake_ip::FakeIpConfig>,
     pub dns_group: String,
     #[serde(alias = "dns_server")]
     pub dns_servers: NoneOrSome<DnsServerSpec>,
@@ -355,6 +357,8 @@ pub struct DnsConfigGroup {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fake_ip: Option<crate::dns::fake_ip::FakeIpConfig>,
     #[serde(default, alias = "server")]
     pub servers: NoneOrSome<DnsServerSpec>,
     #[serde(default, rename = "final", skip_serializing_if = "Option::is_none")]
@@ -437,6 +441,7 @@ pub struct ExpandedDnsPolicyRule {
 /// A DNS group with all specs expanded.
 #[derive(Debug, Clone)]
 pub struct ExpandedDnsGroup {
+    pub fake_ip: Option<crate::dns::fake_ip::FakeIpOptions>,
     pub name: String,
     pub specs: Vec<ExpandedDnsSpec>,
     /// Resolved final upstream tag. `None` denotes a legacy composite group.
@@ -606,6 +611,7 @@ servers: my-dns-group
     fn test_dns_config_resolved_group() {
         // After validation, servers should be a single group name
         let config = DnsConfig {
+            fake_ip: None,
             servers: NoneOrSome::One(DnsServerSpec::Simple("my-resolved-group".to_string())),
             final_server: None,
             rules: Vec::new(),

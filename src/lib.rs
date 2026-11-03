@@ -64,6 +64,7 @@ mod address;
 mod anytls;
 mod async_stream;
 mod buf_reader;
+pub mod certificates;
 mod client_proxy_chain;
 mod client_proxy_selector;
 mod copy_bidirectional;
@@ -71,7 +72,9 @@ mod copy_bidirectional_message;
 mod crypto;
 pub mod dns;
 pub mod dynamic;
+mod file_watcher;
 mod h2mux;
+mod http2;
 mod http_handler;
 pub mod hysteria2;
 mod hysteria2_client;
@@ -87,6 +90,7 @@ mod mixed_handler;
 mod naiveproxy;
 mod option_util;
 mod port_forward_handler;
+mod prepend_stream;
 mod quic_server;
 mod quic_stream;
 mod reality;
@@ -94,6 +98,8 @@ mod reality_client_handler;
 mod replay_filter;
 pub mod resolver;
 mod routing;
+#[cfg(target_os = "linux")]
+mod splice;
 
 /// Validate a sing-box route rule-set with the exact parser and support policy
 /// used by shoes selectors. Control-plane adapters use this before publishing
@@ -107,6 +113,9 @@ pub fn validate_route_rule_set(format: &str, bytes: &[u8]) -> Result<(), String>
         Err("rule-set contains predicates shoes cannot evaluate without widening it".into())
     }
 }
+#[cfg(unix)]
+mod ip_stack;
+pub mod resources;
 mod rustls_config_util;
 mod rustls_connection_util;
 mod shadow_tls;
@@ -130,6 +139,9 @@ mod uuid_util;
 mod vless;
 mod vmess;
 mod websocket;
+#[cfg(unix)]
+mod wireguard;
+mod xhttp;
 mod xudp;
 
 /// Configuration types.

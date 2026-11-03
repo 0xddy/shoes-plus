@@ -149,6 +149,8 @@ impl Serialize for NamedPem {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum Config {
+    GlobalLimits(super::GlobalLimits),
+    CertificateSource(crate::certificates::NamedSource),
     Server(ServerConfig),
     /// TUN device server - accepts IP packets from a TUN device.
     /// This is separate from Server because TUN doesn't use bind_location or transport.
@@ -192,7 +194,20 @@ impl<'de> serde::de::Deserialize<'de> for Config {
         let is_tun_config = has_device_name || has_device_fd;
 
         // Try to determine which variant based on fields
-        if has_pem {
+        if map.contains_key(Value::String("global_limits".into())) {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Limits {
+                global_limits: super::GlobalLimits,
+            }
+            serde_yaml::from_value::<Limits>(value)
+                .map(|entry| Config::GlobalLimits(entry.global_limits))
+                .map_err(Error::custom)
+        } else if map.contains_key("certificate_source") {
+            serde_yaml::from_value(value)
+                .map(Config::CertificateSource)
+                .map_err(Error::custom)
+        } else if has_pem {
             // NamedPem (pem field is unique to NamedPem)
             serde_yaml::from_value(value)
                 .map(Config::NamedPem)
@@ -246,12 +261,19 @@ impl serde::ser::Serialize for Config {
         S: serde::ser::Serializer,
     {
         match self {
+            Config::GlobalLimits(limits) => {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("global_limits", limits)?;
+                map.end()
+            }
             Config::Server(server) => server.serialize(serializer),
             Config::TunServer(tun) => tun.serialize(serializer),
             Config::ClientConfigGroup(group) => group.serialize(serializer),
             Config::RuleConfigGroup(group) => group.serialize(serializer),
             Config::DnsConfigGroup(group) => group.serialize(serializer),
             Config::NamedPem(pem) => pem.serialize(serializer),
+            Config::CertificateSource(source) => source.serialize(serializer),
         }
     }
 }
@@ -325,6 +347,7 @@ mod tests {
                     dns_resolver: None,
                     address: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
                     protocol: ClientProxyConfig::Http {
+                        http_version: Default::default(),
                         username: None,
                         password: None,
                         resolve_hostname: false,

@@ -385,11 +385,16 @@ impl AnyTlsSession {
 
                 // Check if stream already exists and register atomically
                 // This prevents race conditions with duplicate SYNs
+                let permit = crate::resources::try_stream();
+                let limit = crate::resources::limits()
+                    .max_streams_per_connection
+                    .unwrap_or(MAX_CONCURRENT_STREAMS)
+                    .min(MAX_CONCURRENT_STREAMS);
                 let mut refused_at_limit = false;
                 let stream_opt = {
                     let mut streams = self.streams.write().await;
                     use std::collections::hash_map::Entry;
-                    if streams.len() >= MAX_CONCURRENT_STREAMS {
+                    if permit.is_none() || streams.len() >= limit {
                         // Counted under the same write lock that inserts, so this is
                         // the exact live count and two concurrent SYNs cannot both
                         // pass it.
@@ -449,6 +454,7 @@ impl AnyTlsSession {
                         self.streams.write().await.remove(&stream_id);
                     } else {
                         let handle = tokio::spawn(async move {
+                            let _permit = permit;
                             // Apply timeout to entire stream handler lifetime
                             // This prevents memory leaks from hung streams
                             let result = tokio::time::timeout(

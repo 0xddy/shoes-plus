@@ -6,7 +6,7 @@ use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::config::VlessPacketEncoding;
-use crate::crypto::{CryptoConnection, CryptoTlsStream, perform_crypto_handshake};
+use crate::crypto::{CryptoConnection, CryptoTlsStream, TlsReadMode};
 use crate::tcp::tcp_handler::{TcpClientHandler, TcpClientSetupResult};
 
 #[derive(Debug)]
@@ -65,9 +65,31 @@ impl TlsClientHandler {
 
 #[async_trait]
 impl TcpClientHandler for TlsClientHandler {
+    async fn try_reuse_tcp_stream(
+        &self,
+        target: &ResolvedLocation,
+    ) -> std::io::Result<Option<TcpClientSetupResult>> {
+        match &self.handler {
+            TlsInnerClientHandler::Default(handler) => handler.try_reuse_tcp_stream(target).await,
+            _ => Ok(None),
+        }
+    }
+    async fn prepare_target(
+        &self,
+        target: ResolvedLocation,
+        resolver: &std::sync::Arc<dyn crate::resolver::Resolver>,
+    ) -> std::io::Result<ResolvedLocation> {
+        match &self.handler {
+            TlsInnerClientHandler::Default(handler) => {
+                handler.prepare_target(target, resolver).await
+            }
+            _ => Ok(target),
+        }
+    }
+
     async fn setup_client_tcp_stream(
         &self,
-        mut client_stream: Box<dyn AsyncStream>,
+        client_stream: Box<dyn AsyncStream>,
         remote_location: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         let mut client_conn =
@@ -83,12 +105,22 @@ impl TcpClientHandler for TlsClientHandler {
             client_conn.set_buffer_limit(Some(size));
         }
 
-        let mut connection = CryptoConnection::new_rustls_client(client_conn);
-        perform_crypto_handshake(&mut connection, &mut client_stream, 16384).await?;
-        let tls_stream = CryptoTlsStream::new(client_stream, connection);
+        let connection = CryptoConnection::new_rustls_client(client_conn);
+        let tls_stream = CryptoTlsStream::handshake(
+            client_stream,
+            connection,
+            if matches!(self.handler, TlsInnerClientHandler::VisionVless { .. }) {
+                TlsReadMode::PreserveRecords
+            } else {
+                TlsReadMode::Stream
+            },
+            &[],
+        )
+        .await?;
 
         match &self.handler {
             TlsInnerClientHandler::Default(handler) => {
+                handler.validate_alpn(tls_stream.alpn_protocol())?;
                 handler
                     .setup_client_tcp_stream(Box::new(tls_stream), remote_location)
                     .await
@@ -120,7 +152,7 @@ impl TcpClientHandler for TlsClientHandler {
 
     async fn setup_client_udp_bidirectional(
         &self,
-        mut client_stream: Box<dyn AsyncStream>,
+        client_stream: Box<dyn AsyncStream>,
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         let mut client_conn =
@@ -136,12 +168,22 @@ impl TcpClientHandler for TlsClientHandler {
             client_conn.set_buffer_limit(Some(size));
         }
 
-        let mut connection = CryptoConnection::new_rustls_client(client_conn);
-        perform_crypto_handshake(&mut connection, &mut client_stream, 16384).await?;
-        let tls_stream = CryptoTlsStream::new(client_stream, connection);
+        let connection = CryptoConnection::new_rustls_client(client_conn);
+        let tls_stream = CryptoTlsStream::handshake(
+            client_stream,
+            connection,
+            if matches!(self.handler, TlsInnerClientHandler::VisionVless { .. }) {
+                TlsReadMode::PreserveRecords
+            } else {
+                TlsReadMode::Stream
+            },
+            &[],
+        )
+        .await?;
 
         match &self.handler {
             TlsInnerClientHandler::Default(handler) => {
+                handler.validate_alpn(tls_stream.alpn_protocol())?;
                 handler
                     .setup_client_udp_bidirectional(Box::new(tls_stream), target)
                     .await

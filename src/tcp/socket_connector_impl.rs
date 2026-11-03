@@ -19,7 +19,6 @@ use crate::async_stream::AsyncStream;
 use crate::config::{ClientConfig, ClientQuicConfig, Transport};
 use crate::quic_stream::QuicStream;
 use crate::resolver::{Resolver, resolve_addresses_via};
-use crate::rustls_config_util::create_client_config;
 use crate::socket_util::{
     OutboundSocketOptions, new_outbound_tcp_socket, new_outbound_udp_socket, new_udp_socket,
     set_tcp_keepalive,
@@ -236,6 +235,7 @@ impl SocketConnectorImpl {
                 );
 
                 let ClientQuicConfig {
+                    key_exchange_groups,
                     verify,
                     use_native_roots,
                     server_fingerprints,
@@ -271,15 +271,23 @@ impl SocketConnectorImpl {
                     (key_bytes, cert_bytes)
                 });
 
-                let rustls_client_config = create_client_config(
-                    verify,
-                    server_fingerprints.into_vec(),
-                    alpn_protocols.into_vec(),
-                    sni_hostname.is_some(),
-                    key_and_cert_bytes,
-                    false, // tls13_only - QUIC enforces TLS 1.3 anyway
-                    use_native_roots,
-                );
+                let http3 = crate::xhttp::connector::contains(&config.protocol);
+                let rustls_client_config =
+                    crate::rustls_config_util::try_client_config_with_groups(
+                        verify,
+                        server_fingerprints.into_vec(),
+                        if http3 && alpn_protocols.is_unspecified() {
+                            vec!["h3".into()]
+                        } else {
+                            alpn_protocols.into_vec()
+                        },
+                        sni_hostname.is_some(),
+                        key_and_cert_bytes,
+                        false, // tls13_only - QUIC enforces TLS 1.3 anyway
+                        use_native_roots,
+                        &key_exchange_groups,
+                    )
+                    .expect("validated TLS client config");
 
                 let quic_client_config = quinn::crypto::rustls::QuicClientConfig::with_initial(
                     Arc::new(rustls_client_config),
@@ -293,7 +301,7 @@ impl SocketConnectorImpl {
                 let mut transport_config = quinn::TransportConfig::default();
                 transport_config
                     .max_concurrent_bidi_streams(0_u32.into())
-                    .max_concurrent_uni_streams(0_u8.into())
+                    .max_concurrent_uni_streams(if http3 { 16_u8 } else { 0 }.into())
                     .keep_alive_interval(Some(std::time::Duration::from_secs(15)))
                     .max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into().unwrap()));
 
@@ -373,6 +381,70 @@ impl SocketConnectorImpl {
 
 #[async_trait]
 impl SocketConnector for SocketConnectorImpl {
+    async fn open_quic_carrier(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        address: &ResolvedLocation,
+    ) -> std::io::Result<super::carrier_dialer::QuicCarrier> {
+        let TransportConfig::Quic {
+            endpoints_v4,
+            endpoints_v6,
+            next_endpoint_index,
+            sni_hostname,
+        } = &self.transport
+        else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "HTTP/3 requires QUIC transport",
+            ));
+        };
+        let domain = sni_hostname
+            .as_deref()
+            .or_else(|| address.address().hostname())
+            .unwrap_or("example.com");
+        let addresses = match address.resolved_addrs() {
+            Some(addresses) => addresses.to_vec(),
+            None => {
+                resolve_addresses_via(resolver, self.dns_resolver.as_deref(), address.location())
+                    .await?
+            }
+        };
+        let mut errors = Vec::new();
+        for target in addresses {
+            let pool = if target.is_ipv6() {
+                endpoints_v6
+            } else {
+                endpoints_v4
+            };
+            if pool.is_empty() {
+                errors.push((
+                    target,
+                    std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "no matching QUIC endpoint",
+                    ),
+                ));
+                continue;
+            }
+            let index = next_endpoint_index.fetch_add(1, Ordering::Relaxed) as usize % pool.len();
+            let endpoint = &pool[index];
+            let result = match endpoint.connect(target, domain) {
+                Ok(connecting) => connecting.await.map_err(std::io::Error::other),
+                Err(error) => Err(std::io::Error::other(error)),
+            };
+            match result {
+                Ok(connection) => {
+                    return Ok(super::carrier_dialer::QuicCarrier {
+                        connection,
+                        _endpoint: endpoint.clone(),
+                    });
+                }
+                Err(error) => errors.push((target, error)),
+            }
+        }
+        Err(serial_socket_attempt_error("HTTP/3 connect", errors))
+    }
+
     async fn connect(
         &self,
         resolver: &Arc<dyn Resolver>,
@@ -653,6 +725,7 @@ mod tests {
         let config = ClientConfig {
             address: address.clone(),
             protocol: ClientProxyConfig::Http {
+                http_version: Default::default(),
                 username: None,
                 password: None,
                 resolve_hostname: false,

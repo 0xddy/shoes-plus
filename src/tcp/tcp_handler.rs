@@ -286,6 +286,14 @@ impl TcpServerSetupResult {
 
 #[async_trait]
 pub trait TcpServerHandler: Send + Sync + Debug {
+    /// Run the HTTP/3 transport on a negotiated QUIC connection.
+    async fn serve_http3(&self, _: quinn::Connection) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "handler does not accept HTTP/3",
+        ))
+    }
+
     async fn setup_server_stream(
         &self,
         server_stream: Box<dyn AsyncStream>,
@@ -302,6 +310,23 @@ pub struct TcpClientSetupResult {
 
 #[async_trait]
 pub trait TcpClientHandler: Send + Sync + Debug {
+    async fn try_reuse_tcp_stream(
+        &self,
+        _: &ResolvedLocation,
+    ) -> std::io::Result<Option<TcpClientSetupResult>> {
+        Ok(None)
+    }
+    async fn prepare_target(
+        &self,
+        target: ResolvedLocation,
+        _: &std::sync::Arc<dyn crate::resolver::Resolver>,
+    ) -> std::io::Result<ResolvedLocation> {
+        Ok(target)
+    }
+    fn validate_alpn(&self, _protocol: Option<&[u8]>) -> std::io::Result<()> {
+        Ok(())
+    }
+
     /// Setup a client connection through this proxy.
     ///
     /// # Arguments

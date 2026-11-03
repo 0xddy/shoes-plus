@@ -1,5 +1,6 @@
 //! Resolver that tries multiple DNS servers in order until one succeeds.
 
+use hickory_resolver::proto::op::ResponseCode;
 use std::fmt::Debug;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -25,12 +26,80 @@ impl Debug for CompositeResolver {
 }
 
 impl CompositeResolver {
+    fn exchange_inner(
+        &self,
+        request: Vec<u8>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> crate::resolver::DnsExchangeFuture {
+        let resolvers = self.resolvers.clone();
+        Box::pin(async move {
+            let mut last =
+                std::io::Error::new(std::io::ErrorKind::NotFound, "no DNS resolvers configured");
+            let mut retained_setup = false;
+            let mut truncated = None;
+            for resolver in resolvers {
+                if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                    last =
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS exchange timed out");
+                    break;
+                }
+                let exchange = match deadline {
+                    Some(deadline) => resolver.exchange_with_deadline(request.clone(), deadline),
+                    None => resolver.exchange(request.clone()),
+                };
+                match exchange.await {
+                    Ok(response) => {
+                        let message = super::message::decode(&response);
+                        if message
+                            .as_ref()
+                            .is_ok_and(|message| message.metadata.truncation)
+                        {
+                            truncated.get_or_insert(response);
+                        } else if truncated.is_none()
+                            || message.is_ok_and(|message| {
+                                matches!(
+                                    message.metadata.response_code,
+                                    ResponseCode::NoError | ResponseCode::NXDomain
+                                )
+                            })
+                        {
+                            return Ok(response);
+                        }
+                    }
+                    Err(error) => {
+                        retained_setup |= crate::resolver::dns_setup_pending(&error);
+                        last = error;
+                    }
+                }
+            }
+            if let Some(response) = truncated {
+                Ok(response)
+            } else if retained_setup {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    crate::resolver::DnsSetupPending,
+                ))
+            } else {
+                Err(last)
+            }
+        })
+    }
     pub fn new(resolvers: Vec<Arc<dyn Resolver>>) -> Self {
         Self { resolvers }
     }
 }
 
 impl Resolver for CompositeResolver {
+    fn exchange(&self, request: Vec<u8>) -> crate::resolver::DnsExchangeFuture {
+        self.exchange_inner(request, None)
+    }
+    fn exchange_with_deadline(
+        &self,
+        request: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> crate::resolver::DnsExchangeFuture {
+        self.exchange_inner(request, Some(deadline))
+    }
     fn resolve_location(
         &self,
         location: &NetLocation,

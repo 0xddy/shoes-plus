@@ -1,5 +1,13 @@
 //! Client configuration types.
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HttpVersion {
+    #[default]
+    H1,
+    H2,
+}
+
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
@@ -358,6 +366,24 @@ where
     Ok((temp.cipher, temp.user_id, temp.udp_enabled, temp.h2mux))
 }
 
+fn deserialize_shadowtls_variant<'de, D>(
+    deserializer: D,
+) -> Result<(String, Option<String>, Box<ClientProxyConfig>), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ShadowTlsFields {
+        password: String,
+        #[serde(default)]
+        sni_hostname: Option<String>,
+        protocol: Box<ClientProxyConfig>,
+    }
+    let fields = ShadowTlsFields::deserialize(deserializer)?;
+    Ok((fields.password, fields.sni_hostname, fields.protocol))
+}
+
 /// Custom deserializer for TlsClientConfig that handles deprecated shadowtls_password field
 fn deserialize_tls_client_config<'de, D>(deserializer: D) -> Result<TlsClientConfig, D::Error>
 where
@@ -368,6 +394,8 @@ where
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct TlsClientConfigTemp {
+        #[serde(default)]
+        key_exchange_groups: super::tls::TlsKeyExchangeGroups,
         #[serde(default = "default_true")]
         verify: bool,
         #[serde(default)]
@@ -404,6 +432,11 @@ where
 
     // Check if deprecated shadowtls_password was used
     if let Some(password) = temp.shadowtls_password {
+        if !temp.key_exchange_groups.is_default() {
+            return Err(serde::de::Error::custom(
+                "key_exchange_groups requires ordinary TLS",
+            ));
+        }
         log::warn!(
             "The 'shadowtls_password' field in TLS client configuration is deprecated. \
              Please use 'type: shadowtls' with 'password' field instead. \
@@ -412,6 +445,7 @@ where
 
         // Transform to ShadowTLS variant internally by wrapping protocol
         return Ok(TlsClientConfig {
+            key_exchange_groups: temp.key_exchange_groups,
             verify: temp.verify,
             use_native_roots: temp.use_native_roots,
             server_fingerprints: temp.server_fingerprints,
@@ -431,6 +465,7 @@ where
 
     // Normal case - no shadowtls_password
     Ok(TlsClientConfig {
+        key_exchange_groups: temp.key_exchange_groups,
         verify: temp.verify,
         use_native_roots: temp.use_native_roots,
         server_fingerprints: temp.server_fingerprints,
@@ -518,8 +553,12 @@ impl Default for ClientConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ClientProxyConfig {
+    Wireguard(super::wireguard::WireguardClientConfig),
+    Xhttp(super::xhttp::XhttpClientConfig),
     Direct,
     Http {
+        #[serde(default)]
+        http_version: HttpVersion,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -555,6 +594,20 @@ pub enum ClientProxyConfig {
     },
     Vless {
         user_id: String,
+        #[serde(
+            default,
+            skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled"
+        )]
+        encryption: super::vless::VlessEncryptionSetting,
+        #[serde(
+            default,
+            rename = "decryption",
+            skip_serializing,
+            deserialize_with = "super::vless::reject_client_decryption"
+        )]
+        _invalid_decryption: (),
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        vision: bool,
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
         udp_enabled: bool,
         /// Per-packet encoding used for UDP over the VLESS byte stream.
@@ -606,6 +659,8 @@ pub enum ClientProxyConfig {
     },
     Reality {
         public_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mldsa65_verify: Option<String>,
         #[serde(default = "default_reality_client_short_id")]
         short_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -628,7 +683,10 @@ pub enum ClientProxyConfig {
 
         protocol: Box<ClientProxyConfig>,
     },
-    #[serde(alias = "shadowtls")]
+    #[serde(
+        alias = "shadowtls",
+        deserialize_with = "deserialize_shadowtls_variant"
+    )]
     ShadowTls {
         /// ShadowTLS password for authentication
         password: String,
@@ -718,6 +776,7 @@ impl ClientProxyConfig {
     /// Returns the protocol name for display/error messages
     pub fn protocol_name(&self) -> &str {
         match self {
+            ClientProxyConfig::Wireguard(_) => "WireGuard",
             ClientProxyConfig::Direct => "Direct",
             ClientProxyConfig::Http { .. } => "HTTP",
             ClientProxyConfig::Socks { .. } => "SOCKS5",
@@ -730,6 +789,7 @@ impl ClientProxyConfig {
             ClientProxyConfig::Tls(..) => "TLS",
             ClientProxyConfig::ShadowTls { .. } => "ShadowTLS",
             ClientProxyConfig::Vmess { .. } => "VMess",
+            ClientProxyConfig::Xhttp(..) => "XHTTP",
             ClientProxyConfig::Websocket(..) => "WebSocket",
             ClientProxyConfig::PortForward => "PortForward",
             ClientProxyConfig::Anytls { .. } => "AnyTLS",
@@ -792,8 +852,10 @@ impl ClientProxyConfig {
                 }
             }
             ClientProxyConfig::ShadowTls { protocol, .. } => protocol.supports_udp_over_tcp(),
+            ClientProxyConfig::Xhttp(config) => config.protocol.supports_udp_over_tcp(),
             ClientProxyConfig::Websocket(config) => config.protocol.supports_udp_over_tcp(),
-            ClientProxyConfig::Direct
+            ClientProxyConfig::Wireguard(_)
+            | ClientProxyConfig::Direct
             | ClientProxyConfig::Http { .. }
             | ClientProxyConfig::Socks { .. }
             | ClientProxyConfig::Hysteria2 { .. }
@@ -835,6 +897,7 @@ impl ClientProxyConfig {
             }
             ClientProxyConfig::Tls(config) => config.protocol.requires_literal_udp_target(),
             ClientProxyConfig::Websocket(config) => config.protocol.requires_literal_udp_target(),
+            ClientProxyConfig::Xhttp(config) => config.protocol.requires_literal_udp_target(),
             _ => false,
         }
     }
@@ -842,6 +905,11 @@ impl ClientProxyConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TlsClientConfig {
+    #[serde(
+        default,
+        skip_serializing_if = "super::tls::TlsKeyExchangeGroups::is_default"
+    )]
+    pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub verify: bool,
     /// Use the operating system's trust policy instead of shoes' bundled

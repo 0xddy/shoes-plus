@@ -22,7 +22,7 @@ use url::Url;
 
 use crate::async_stream::AsyncStream;
 use crate::config::Hysteria2MasqueradeConfig;
-use crate::crypto::{CryptoConnection, CryptoTlsStream, perform_crypto_handshake};
+use crate::crypto::{CryptoConnection, CryptoTlsStream, TlsReadMode};
 
 type H3RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 type H3RecvStream = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
@@ -498,12 +498,13 @@ async fn connect_upstream(
                 format!("could not create masquerade TLS client: {e}"),
             )
         })?;
-        let mut connection = CryptoConnection::new_rustls_client(client);
-        perform_crypto_handshake(&mut connection, &mut stream, 16_384).await?;
-        if connection.alpn_protocol() == Some(b"h2") {
+        let connection = CryptoConnection::new_rustls_client(client);
+        let tls_stream =
+            CryptoTlsStream::handshake(stream, connection, TlsReadMode::Stream, &[]).await?;
+        if tls_stream.alpn_protocol() == Some(b"h2") {
             protocol = UpstreamProtocol::Http2;
         }
-        stream = Box::new(CryptoTlsStream::new(stream, connection));
+        stream = Box::new(tls_stream);
     }
 
     Ok((stream, protocol))

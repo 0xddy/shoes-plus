@@ -16,19 +16,27 @@
 pub mod client;
 pub mod common;
 pub mod dns;
+pub mod global;
 pub mod groups;
+pub use global::GlobalLimits;
 pub mod rules;
 pub mod selection;
 pub mod server;
 pub mod shadowsocks;
+pub mod tls;
 pub mod transport;
+pub use tls::TlsKeyExchangeGroups;
 pub mod tun;
+pub mod vless;
+pub mod wireguard;
+pub mod xhttp;
 
 // Re-export all public types for convenience
 #[allow(unused_imports)]
 pub use client::{
-    ClientConfig, ClientProxyConfig, H2MuxConfig, Hysteria2ClientObfs, ShadowsocksUdpMode,
-    TlsClientConfig, VlessPacketEncoding, WebsocketClientConfig, parse_go_duration,
+    ClientConfig, ClientProxyConfig, H2MuxConfig, HttpVersion, Hysteria2ClientObfs,
+    ShadowsocksUdpMode, TlsClientConfig, VlessPacketEncoding, WebsocketClientConfig,
+    parse_go_duration,
 };
 pub use common::DEFAULT_REALITY_SHORT_ID;
 #[allow(unused_imports)]

@@ -207,7 +207,7 @@ fn net_error_to_io(error: NetError) -> std::io::Error {
 }
 
 #[derive(Clone)]
-struct QueryProfileDnsHandle<H> {
+pub(super) struct QueryProfileDnsHandle<H> {
     inner: H,
     client_subnet: Option<DnsClientSubnet>,
     trust_ad: bool,
@@ -235,10 +235,10 @@ impl<H: DnsHandle> DnsHandle for QueryProfileDnsHandle<H> {
 /// or encrypted. The same implementation therefore covers UDP, TCP, DoT,
 /// DoH, DoQ, and DoH3 without modifying their transports.
 #[derive(Clone)]
-struct QueryProfileConnectionProvider {
-    inner: ProxyRuntimeProvider,
-    client_subnet: Option<DnsClientSubnet>,
-    trust_ad: bool,
+pub(super) struct QueryProfileConnectionProvider {
+    pub(super) inner: ProxyRuntimeProvider,
+    pub(super) client_subnet: Option<DnsClientSubnet>,
+    pub(super) trust_ad: bool,
 }
 
 impl ConnectionProvider for QueryProfileConnectionProvider {
@@ -277,6 +277,7 @@ impl ConnectionProvider for QueryProfileConnectionProvider {
 /// Resolver implementation using hickory-dns.
 /// Uses ProxyRuntimeProvider for all connections (both direct and proxied).
 pub struct HickoryResolver {
+    raw: Arc<super::exchange::RawDnsExchange>,
     inner: Resolver<QueryProfileConnectionProvider>,
     description: String,
     ip_strategy: IpStrategy,
@@ -590,7 +591,8 @@ impl HickoryResolver {
             trust_ad: options.trust_ad,
         };
 
-        let mut builder = Resolver::builder_with_config(config, provider);
+        let servers = config.name_servers().to_vec();
+        let mut builder = Resolver::builder_with_config(config, provider.clone());
         let resolver_opts = builder.options_mut();
         let preserve_system_query_tuning = base_options.is_some();
         if let Some(base_options) = base_options {
@@ -602,6 +604,12 @@ impl HickoryResolver {
             *resolver_opts = base_options;
         }
         apply_runtime_resolver_options(resolver_opts, &options, preserve_system_query_tuning);
+        let raw = Arc::new(super::exchange::RawDnsExchange::new(
+            servers,
+            provider,
+            resolver_opts.clone(),
+            options.use_native_roots,
+        ));
         let builder = builder.with_tls_config(crate::rustls_config_util::create_dns_client_config(
             options.use_native_roots,
         ));
@@ -610,6 +618,7 @@ impl HickoryResolver {
             .map_err(|e| std::io::Error::other(format!("failed to build resolver: {e}")))?;
 
         Ok(Self {
+            raw,
             inner: resolver,
             description,
             ip_strategy: options.ip_strategy,
@@ -758,6 +767,18 @@ fn merge_dual_stack_results(
 }
 
 impl ShoesResolver for HickoryResolver {
+    fn exchange(&self, request: Vec<u8>) -> crate::resolver::DnsExchangeFuture {
+        let raw = self.raw.clone();
+        Box::pin(async move { raw.exchange(request).await })
+    }
+    fn exchange_with_deadline(
+        &self,
+        request: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> crate::resolver::DnsExchangeFuture {
+        let raw = self.raw.clone();
+        Box::pin(async move { raw.exchange_with_deadline(request, deadline).await })
+    }
     fn resolve_location(
         &self,
         location: &NetLocation,
@@ -1214,6 +1235,9 @@ mod tests {
         let server_name: Arc<str> = Arc::from("dns.example.com");
 
         let vless = single_proxy_chain(ClientProxyConfig::Vless {
+            encryption: Default::default(),
+            vision: false,
+            _invalid_decryption: (),
             user_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
             udp_enabled: true,
             packet_encoding: None,
@@ -1229,6 +1253,9 @@ mod tests {
         .expect("UDP-capable proxy must be accepted for DoQ");
 
         let h3_vless = single_proxy_chain(ClientProxyConfig::Vless {
+            encryption: Default::default(),
+            vision: false,
+            _invalid_decryption: (),
             user_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
             udp_enabled: true,
             packet_encoding: None,

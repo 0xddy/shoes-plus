@@ -64,6 +64,17 @@ pub fn build_client_proxy_chain(
     let initial_hop: Vec<InitialHopEntry> = hops[0]
         .iter()
         .map(|config| {
+            if let crate::config::ClientProxyConfig::Wireguard(wg) = &config.protocol {
+                #[cfg(unix)]
+                return InitialHopEntry::Direct(Box::new(
+                    crate::wireguard::client::Connector::new(config, wg, resolver.clone()),
+                ));
+                #[cfg(not(unix))]
+                {
+                    let _ = wg;
+                    unreachable!("WireGuard requires Unix");
+                }
+            }
             // Find the first proxy address for QUIC socket configuration
             let target_address = find_first_proxy_address(&hops, config);
 

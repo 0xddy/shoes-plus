@@ -138,11 +138,17 @@ pub async fn start_from_config(
         info!("Loaded {} PEM files", pem_count);
     }
 
+    let mut validated = create_server_configs(configs)?;
+    let mut certificates = crate::certificates::Registry::prepare(&mut validated, None).await?;
+    certificates.bind_pending().await?;
     let crate::config::ValidatedConfigs {
         configs: validated_configs,
+        global_limits,
         dns_groups,
-    } = create_server_configs(configs)?;
+        ..
+    } = validated;
 
+    crate::resources::configure_optional(global_limits)?;
     // Build DNS registry from expanded groups
     let mut dns_registry = build_dns_registry(dns_groups).await?;
 
@@ -194,6 +200,7 @@ pub async fn start_from_config(
         join_handles.extend(start_servers(Config::Server(server_config), resolver).await?);
     }
 
+    certificates.start().await;
     // Run TUN server (blocks until shutdown). close_fd_on_drop = false because mobile owns the FD
     #[cfg(unix)]
     let result = run_tun_from_config(tun_config, shutdown_rx, false).await;
@@ -203,6 +210,7 @@ pub async fn start_from_config(
         "TUN is not supported on this platform",
     ));
 
+    certificates.shutdown().await;
     // Cleanup any servers when TUN stops
     for handle in join_handles {
         handle.abort();

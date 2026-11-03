@@ -1,7 +1,8 @@
 [package]
 name = "shoes"
-version = "0.2.8"
+version = "0.3.6+shoes-plus"
 edition = "2024"
+rust-version = "1.99.1"
 license = "MIT"
 publish = false
 description = "A production-oriented multi-protocol proxy core and server."
@@ -10,6 +11,11 @@ repository = "https://github.com/0xddy/shoes-plus"
 readme = "README.md"
 keywords = ["proxy", "proxy-server", "shadowsocks", "v2ray", "vmess"]
 categories = ["command-line-utilities", "network-programming"]
+
+[package.metadata.upstream]
+repository = "https://github.com/cfal/shoes"
+tag = "v0.3.6"
+revision = "3737e07467387044e677ae7cf8b1c16d291f1b68"
 
 [lib]
 name = "shoes"
@@ -31,9 +37,12 @@ ffi = []  # Enable FFI module for non-Android builds
 absurd_extreme_comparisons = "allow"
 
 [dependencies]
+zeroize = "1"
+# Pin REALITY hooks directly so embedding workspaces do not need a rustls patch.
+reality-rustls = { package = "rustls", git = "https://github.com/cfal/rustls", rev = "f1a23c187330386e9e7f14a21dbae368034dc430", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 arc-swap = "*"
 async-trait = "*"
-aws-lc-rs = { version = "*", default-features = false }
+aws-lc-rs = { version = "1.18.2", default-features = false }
 base64 = "*"
 # BLAKE2b-256 keys Hysteria2's Salamander obfuscation. Pinned to the 0.10
 # line, which is a generation behind the md-5/digest 0.11 crates above and
@@ -41,7 +50,7 @@ base64 = "*"
 # putting a release candidate in a deployed proxy. Revisit when blake2 0.11
 # ships stable.
 blake2 = "0.10"
-blake3 = "*"
+blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "cd98c1c4112ed3b2cf2140e1844f266b3d665b53" }
 bytes = "*"
 chrono = "*"
 chacha20poly1305 = "0.10"
@@ -50,22 +59,29 @@ digest = "*"
 etherparse = "*"
 flate2 = { version = "*", default-features = false, features = ["rust_backend"] }
 futures = "*"
-h2 = "*"
-h3 = "*"
-h3-quinn = "*"
-hickory-resolver = { version = "*", default-features = false, features = ["system-config", "tokio", "tls-aws-lc-rs", "https-aws-lc-rs", "h3-aws-lc-rs", "quic-aws-lc-rs"] }
+h2 = "0.4.20"
+h3 = { git = "https://github.com/cfal/h3", rev = "a0a7a53a143798d71884df36cfac4dd36cd087e6", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3-quinn = { git = "https://github.com/cfal/h3", rev = "a0a7a53a143798d71884df36cfac4dd36cd087e6" }
+hickory-resolver = { git = "https://github.com/cfal/hickory-dns", rev = "3fa0a0e3ebd9df778256f18e9264f70d284d31c0", default-features = false, features = ["system-config", "tokio", "tls-aws-lc-rs", "https-aws-lc-rs", "h3-aws-lc-rs", "quic-aws-lc-rs"] }
 http = "*"
 http-body-util = "*"
 hyper = { version = "*", features = ["client", "server", "http1", "http2"] }
+httparse = "1"
+httpdate = "1"
+instant-acme = { version = "=0.8.5", default-features = false, features = ["aws-lc-rs", "rcgen", "time", "x509-parser"] }
 hyper-util = { version = "*", features = ["tokio", "server"] }
 indexmap = "*"
 libc = "*"
 log = { version = "*", features = ["std", "release_max_level_debug"] }
 lru = "*"
 md-5 = "*"
+ml-kem = { version = "0.3.3", features = ["zeroize"] }
 memchr = "*"
 mime_guess = "*"
-notify = "*"
+notify = "8.2.1"
+ipnetwork = "0.21"
+ipnet = { version = "2", features = ["serde"] }
+x25519-dalek = "2"
 parking_lot = "*"
 percent-encoding = "*"
 quinn = { version = "0.11", default-features = false, features = ["log", "platform-verifier", "runtime-tokio", "rustls-aws-lc-rs"] }
@@ -75,47 +91,57 @@ quinn = { version = "0.11", default-features = false, features = ["log", "platfo
 quinn-proto = "0.11"
 rand = "*"
 rand_core = "*"
-rcgen = { version = "*", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "*"
 resolv-conf = "*"
 rust-argon2 = "*"
 rustc-hash = "*"
-rustls = "*"
+rustls = "0.23.46"
 rustls-platform-verifier = "*"
 serde = { version = "*", features = ["derive", "std"] }
 serde_json = "*"
 serde_yaml = "*"
 sha2 = "*"
 shake = "*"
-smoltcp = { version = "*", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp", "socket-udp", "socket-tcp", "socket-tcp-cubic", "phy-tuntap_interface", "assembler-max-segment-count-32"] }
+smoltcp = { git = "https://github.com/cfal/smoltcp", rev = "a80fa50dce926117669ef061f55f4d6bdad0904a", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp", "socket-udp", "socket-tcp", "socket-tcp-cubic", "phy-tuntap_interface", "assembler-max-segment-count-32", "auto-icmp-echo-reply", "segmentation-offload"] }
 socket2 = { version = "*", features = ["all"] }
 subtle = "*"
-tokio = { version = "*", features = [
+tokio = { version = "1.54.1", features = [
     "fs",
     "io-util",
     "macros",
     "net",
     "rt-multi-thread",
+    "signal",
     "sync",
     "time",
 ] }
-tokio-util = { version = "*", features = ["time"] }
-tun = { version = "*", features = ["async"] }
+tokio-util = { version = "0.7.20", features = ["time", "rt"] }
+tun = { version = "0.8.14", features = ["async"] }
 url = "*"
-webpki-roots = { version = "*" }
+webpki-roots = { version = "1.0.11" }
 x509-parser = { version = "*", default-features = false, features = ["verify-aws"] }
+
+[target.'cfg(unix)'.dependencies]
+gotatun = { version = "=0.10.2", features = ["device"] }
 
 [dev-dependencies]
 assert_matches = "1.5"
-rcgen = { version = "*", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 # `test-util` gives tests a pausable clock. Rate-limit tests assert on elapsed
 # time, and against the real clock those are both slow and flaky.
-tokio = { version = "*", features = ["test-util"] }
+tokio = { version = "1.54.1", features = ["test-util"] }
 rustls-pemfile = "*"
 tempfile = "*"
 tokio-rustls = "*"
 
 [patch.crates-io]
+nix = { git = "https://github.com/nix-rust/nix", rev = "3eae6d68ec6382fef7b38cd58f97458e59a71af9" }
+hickory-proto = { git = "https://github.com/cfal/hickory-dns", rev = "3fa0a0e3ebd9df778256f18e9264f70d284d31c0" }
+hickory-net = { git = "https://github.com/cfal/hickory-dns", rev = "3fa0a0e3ebd9df778256f18e9264f70d284d31c0" }
+hickory-resolver = { git = "https://github.com/cfal/hickory-dns", rev = "3fa0a0e3ebd9df778256f18e9264f70d284d31c0" }
+h3 = { git = "https://github.com/cfal/h3", rev = "a0a7a53a143798d71884df36cfac4dd36cd087e6" }
+h3-quinn = { git = "https://github.com/cfal/h3", rev = "a0a7a53a143798d71884df36cfac4dd36cd087e6" }
 quinn = { path = "vendor/quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
 

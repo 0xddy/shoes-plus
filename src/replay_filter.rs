@@ -38,13 +38,9 @@ struct TimeEntry {
 ///
 /// # Sizing
 ///
-/// There is no entry ceiling, only the window. That matches both reference
-/// implementations -- sing-box's `replay.SimpleFilter` and Xray's `antireplay`
-/// filter are each bounded by time alone -- and a ceiling would be worse than it
-/// looks: refusing new values once full hands an attacker a way to lock legitimate
-/// clients out, and evicting early silently shortens the replay window that is the
-/// whole point. Feed it only values that have already passed a cheap authenticity
-/// check, and the window is the bound.
+/// At most 65,536 authenticated nonces can be active per inbound and protocol.
+/// When full, reject a new value until expiration without forgetting any existing nonce.
+
 #[derive(Debug)]
 pub struct ReplayFilter {
     by_age: VecDeque<TimeEntry>,
@@ -71,7 +67,7 @@ impl ReplayFilter {
             self.by_age.pop_front();
         }
 
-        if self.seen.contains(value) {
+        if self.seen.len() >= 65_536 || self.seen.contains(value) {
             return false;
         }
 

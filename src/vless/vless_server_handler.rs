@@ -30,6 +30,8 @@ use super::vless_util::{
 };
 
 pub struct VlessTcpServerHandler {
+    encryption: Option<Arc<super::encryption::ServerEncryption>>,
+    vision: bool,
     users: Arc<dyn UserRegistry>,
     udp_enabled: bool,
     proxy_selector: Arc<ClientProxySelector>,
@@ -48,6 +50,16 @@ impl std::fmt::Debug for VlessTcpServerHandler {
 }
 
 impl VlessTcpServerHandler {
+    pub(crate) fn with_encryption(
+        mut self,
+        encryption: Option<Arc<super::encryption::ServerEncryption>>,
+        vision: bool,
+    ) -> Self {
+        self.encryption = encryption;
+        self.vision = vision;
+        self
+    }
+
     pub fn new(
         users: Arc<dyn UserRegistry>,
         udp_enabled: bool,
@@ -56,6 +68,8 @@ impl VlessTcpServerHandler {
         fallback: Option<NetLocation>,
     ) -> Self {
         Self {
+            encryption: None,
+            vision: false,
             users,
             udp_enabled,
             proxy_selector,
@@ -138,6 +152,22 @@ impl TcpServerHandler for VlessTcpServerHandler {
         &self,
         mut server_stream: Box<dyn AsyncStream>,
     ) -> std::io::Result<TcpServerSetupResult> {
+        if let Some(encryption) = &self.encryption {
+            let stream = encryption.handshake(server_stream).await?;
+            if self.vision {
+                return setup_vision_server(
+                    stream,
+                    &self.users,
+                    self.udp_enabled,
+                    self.proxy_selector.clone(),
+                    &self.resolver,
+                    None,
+                    super::vision_stream::VisionWriteErrorPolicy::AcknowledgeAccepted,
+                )
+                .await;
+            }
+            server_stream = Box::new(stream);
+        }
         let mut stream_reader = StreamReader::new_with_buffer_size(800);
 
         let client_version = stream_reader.peek_u8(&mut server_stream).await?;
@@ -324,7 +354,7 @@ impl TcpServerHandler for VlessTcpServerHandler {
 
 /// Setup a VISION+VLESS stream from a CryptoTlsStream (for REALITY+Vision support)
 pub async fn setup_custom_tls_vision_vless_server_stream<IO>(
-    mut tls_stream: CryptoTlsStream<IO>,
+    tls_stream: CryptoTlsStream<IO>,
     users: &Arc<dyn UserRegistry>,
     udp_enabled: bool,
     proxy_selector: Arc<ClientProxySelector>,
@@ -333,6 +363,30 @@ pub async fn setup_custom_tls_vision_vless_server_stream<IO>(
 ) -> std::io::Result<TcpServerSetupResult>
 where
     IO: AsyncStream + 'static,
+{
+    setup_vision_server(
+        tls_stream,
+        users,
+        udp_enabled,
+        proxy_selector,
+        resolver,
+        fallback,
+        super::vision_stream::VisionWriteErrorPolicy::Legacy,
+    )
+    .await
+}
+
+async fn setup_vision_server<S>(
+    mut tls_stream: S,
+    users: &Arc<dyn UserRegistry>,
+    udp_enabled: bool,
+    proxy_selector: Arc<ClientProxySelector>,
+    resolver: &Arc<dyn Resolver>,
+    fallback: Option<NetLocation>,
+    policy: super::vision_stream::VisionWriteErrorPolicy,
+) -> std::io::Result<TcpServerSetupResult>
+where
+    S: super::vision_transport::VisionTransport + 'static,
 {
     let mut stream_reader = StreamReader::new_with_buffer_size(800);
 
@@ -343,6 +397,7 @@ where
             client_version
         );
         if let Some(ref fb) = fallback {
+            tls_stream.allow_streaming_reads();
             return vless_fallback_to_dest(tls_stream, stream_reader, fb, resolver).await;
         }
         return Err(std::io::Error::other(format!(
@@ -362,6 +417,7 @@ where
         None => {
             debug!("VLESS/Vision UUID mismatch");
             if let Some(ref fb) = fallback {
+                tls_stream.allow_streaming_reads();
                 return vless_fallback_to_dest(tls_stream, stream_reader, fb, resolver).await;
             }
             return Err(std::io::Error::other("Unknown user id"));
@@ -370,6 +426,7 @@ where
     if !bind_connection_user_for_fallback(&user) {
         debug!("VLESS/Vision UUID resolved but the user could not be admitted");
         if let Some(ref fb) = fallback {
+            tls_stream.allow_streaming_reads();
             return vless_fallback_to_dest(tls_stream, stream_reader, fb, resolver).await;
         }
         return Err(std::io::Error::other("Unknown user id"));
@@ -400,15 +457,13 @@ where
 
             let flow_stream: Box<dyn AsyncStream> = if flow == XTLS_VISION_FLOW {
                 debug!("Creating VISION stream (Custom TLS) for flow: {}", flow);
-                let (io, session) = tls_stream.into_inner();
 
-                Box::new(VisionStream::new_server(
-                    io,
-                    session,
-                    user_uuid,
-                    unparsed_data,
-                )?)
+                Box::new(
+                    VisionStream::new_server(tls_stream, user_uuid, unparsed_data)?
+                        .with_write_error_policy(policy),
+                )
             } else {
+                tls_stream.allow_streaming_reads();
                 Box::new(tls_stream)
             };
 
@@ -435,6 +490,7 @@ where
             debug!("Remote location parsed: {}", remote_location);
             let unparsed_data = stream_reader.unparsed_data();
 
+            tls_stream.allow_streaming_reads();
             write_all(&mut tls_stream, SERVER_RESPONSE_HEADER).await?;
             let mut vless_stream = VlessMessageStream::new(tls_stream);
             if !unparsed_data.is_empty() {
@@ -462,12 +518,9 @@ where
             if flow == XTLS_VISION_FLOW {
                 debug!("Creating VISION+XUDP stream (Custom TLS) with session-based UDP sockets");
 
-                // Extract components from CryptoTlsStream
-                let (io, session) = tls_stream.into_inner();
-
                 // Create VISION stream (will send VLESS response automatically on first write)
-                let vision_stream =
-                    VisionStream::new_server(io, session, user_uuid, unparsed_data)?;
+                let vision_stream = VisionStream::new_server(tls_stream, user_uuid, unparsed_data)?
+                    .with_write_error_policy(policy);
 
                 // Wrap VISION stream in XUDP stream
                 let xudp_stream =
@@ -484,6 +537,7 @@ where
                 );
 
                 // Send VLESS response header immediately
+                tls_stream.allow_streaming_reads();
                 write_all(&mut tls_stream, SERVER_RESPONSE_HEADER).await?;
 
                 // Wrap TLS stream in XUDP stream
